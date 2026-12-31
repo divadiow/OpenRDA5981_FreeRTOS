@@ -40,6 +40,7 @@
 #include "FreeRTOS.h"
 #include "semphr.h"
 #include "task.h"
+#include "cmsis.h"
 
 /** Set this to 1 if you want the stack size passed to sys_thread_new() to be
  * interpreted as number of stack words (FreeRTOS-like).
@@ -273,7 +274,14 @@ sys_sem_signal(sys_sem_t *sem)
   LWIP_ASSERT("sem != NULL", sem != NULL);
   LWIP_ASSERT("sem->sem != NULL", sem->sem != NULL);
 
-  ret = xSemaphoreGive(sem->sem);
+  /* The RDA MAC can signal its sleep semaphore directly from IRQ 8. */
+  if (__get_IPSR() != 0U) {
+    BaseType_t woken = pdFALSE;
+    ret = xSemaphoreGiveFromISR(sem->sem, &woken);
+    portYIELD_FROM_ISR(woken);
+  } else {
+    ret = xSemaphoreGive(sem->sem);
+  }
   /* queue full is OK, this is a signal only... */
   LWIP_ASSERT("sys_sem_signal: sane return value",
     (ret == pdTRUE) || (ret == errQUEUE_FULL));
@@ -342,13 +350,18 @@ sys_mbox_post(sys_mbox_t *mbox, void *msg)
   ret = xQueueSendToBack(mbox->mbx, &msg, portMAX_DELAY);
   LWIP_ASSERT("mbox post failed", ret == pdTRUE);
 }
-#include "cmsis.h"
 err_t
 sys_mbox_trypost(sys_mbox_t *mbox, void *msg)
 {
     if(__get_IPSR() != 0U)
     {
-        return sys_mbox_trypost_fromisr(mbox, msg);
+        err_t result = sys_mbox_trypost_fromisr(mbox, msg);
+        /* RDA's event callback ignores ERR_NEED_SCHED. */
+        if (result == ERR_NEED_SCHED) {
+            portYIELD_FROM_ISR(pdTRUE);
+            return ERR_OK;
+        }
+        return result;
     }
   BaseType_t ret;
   LWIP_ASSERT("mbox != NULL", mbox != NULL);
