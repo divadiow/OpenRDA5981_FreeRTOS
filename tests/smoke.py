@@ -86,6 +86,7 @@ def start(trace_code=True):
         (0x18004000, 0x100000),
         (0x100000, 0x20000),
         (0x180000, 0x18000),
+        (0x20000000, 0x2000),  # test input buffers outside heap_5
         (0x40000000, 0x130000),
         (0xE000E000, 0x2000),
     ]:
@@ -131,15 +132,18 @@ start()
 base = s["__IramLeft"]
 end = s["__StackLimit"]
 assert end == 0x11f000 and s["__StackTop"] == 0x120000
-assert s["__HeapBase"] == 0x180000 and s["__HeapLimit"] == 0x196000
+assert s["__HeapBase"] == 0x180000 and s["__HeapLimit"] == 0x198000
 run("vPortInitialiseBlocks")
 available=rd(s["xFreeBytesRemaining"])
 print("heap regions", hex(base), hex(end), "total free", available)
-assert available == end-base + 0x16000 - 16
-p=run("pvPortMalloc",60000)
-assert p >= 0x180000 and p+60000 <= 0x196000
-run("vPortFree", p)
-assert rd(s["xFreeBytesRemaining"]) == available
+assert available == end-base + 0x18000 - 16
+# Exercise the last byte of both banks, including the former libc reserve.
+for lo, hi in ((base, end), (0x180000, 0x198000)):
+    p = run("pvPortMalloc", hi - lo - 16)
+    assert p == lo + 8 and p % 8 == 0
+    u.mem_write(hi - 9, b"Z")
+    run("vPortFree", p)
+    assert rd(s["xFreeBytesRemaining"]) == available
 start()
 run("entry_main", stop=["vTaskStartScheduler"])
 assert stopped == "vTaskStartScheduler"
@@ -306,17 +310,17 @@ u.mem_write(0x100080,b'\xa5'*(0x1e000))
 run("Reset_Handler", stop=["vTaskStartScheduler"])
 assert stopped == "vTaskStartScheduler" and rd(s["pxCurrentTCB"])
 for mode,expected in [(0,"001122334455"),(1,"041122334455")]:
-    run("rda59xx_get_macaddr",0x197000,mode)
-    assert bytes(u.mem_read(0x197000,6)).hex()==expected
-run("WiFI_GetMacAddress",0x197000)
-assert bytes(u.mem_read(0x197000,6)).hex()=="001122334455"
+    run("rda59xx_get_macaddr",0x20000000,mode)
+    assert bytes(u.mem_read(0x20000000,6)).hex()==expected
+run("WiFI_GetMacAddress",0x20000000)
+assert bytes(u.mem_read(0x20000000,6)).hex()=="001122334455"
 print("reset, vector table, factory MAC, AP MAC OK")
 start()
 run("vPortInitialiseBlocks")
 fail_write=False
 flash=bytearray([255])*0x100000
 addr=0xf40fc
-ptr=0x197020
+ptr=0x20000020
 data=bytes(i%251 for i in range(530))
 u.mem_write(ptr,data)
 assert run("HAL_FlashWrite",ptr,len(data),addr)==0
@@ -346,9 +350,24 @@ for repeat in range(2):
 print("EasyFlash save, read, power-cycle and reload OK")
 start()
 run("vPortInitialiseBlocks")
-assert run("_sbrk",8192)==0x196000
-assert run("_sbrk",1)==0xffffffff
-assert run("_sbrk",(-8193)&0xffffffff)==0xffffffff
+assert "_sbrk" not in s and "_sbrk_r" not in s
+# Cross the newlib and public allocation APIs in both directions.
+reent = rd(s["_impure_ptr"])
+p = run("_calloc_r", reent, 47, 4)
+assert p and bytes(u.mem_read(p, 188)) == bytes(188)
+u.mem_write(p, bytes(range(188)))
+q = run("__wrap_realloc", p, 94000)
+assert q >= 0x180000 and q + 94000 <= 0x198000
+assert run("_realloc_r", reent, q, 0x7fffffff) == 0
+assert rd(reent) == 12 and bytes(u.mem_read(q, 188)) == bytes(range(188))
+run("_free_r", reent, q)
+p = run("__wrap_malloc", 16)
+assert p and run("_realloc_r", reent, p, 0) == 0
+p = run("_malloc_r", reent, 100)
+assert p
+run("__wrap_free", p)
+assert run("_calloc_r", reent, 0x40000000, 4) == 0
+assert rd(s["xFreeBytesRemaining"]) == available
 assert run("__wrap_calloc",0x40000000,4)==0
 import random
 rng=random.Random(5981)
@@ -366,7 +385,7 @@ for i in range(1000):
     if not ptr:
         if old: assert bytes(u.mem_read(old,len(v)))==v
         continue
-    assert (base <= ptr < ptr+length <= end or 0x180000 <= ptr < ptr+length <= 0x196000), (i,hex(ptr),length)
+    assert (base <= ptr < ptr+length <= end or 0x180000 <= ptr < ptr+length <= 0x198000), (i,hex(ptr),length)
     count=min(len(v),length)
     if count: assert bytes(u.mem_read(ptr,count))==v[:count],(i,k,length,len(v))
     new=bytes([i%251])*length
@@ -377,6 +396,17 @@ for ptr,v in slots.values():
     run("vPortFree", ptr)
 assert rd(s["xFreeBytesRemaining"])==available,(rd(s["xFreeBytesRemaining"]), available)
 print("1000 allocator operations OK, all space recovered")
+# newlib keeps a cache for decimal conversion. It must stabilise after warm-up.
+for iteration in range(4):
+    for num in (b"31.45", b"1.234567890123456789e-200", b"9.99999999999999e298"):
+        u.mem_write(0x20000000, num + b"\0")
+        run("atof", 0x20000000)
+        assert struct.pack("<II", reg(), reg(1)) == struct.pack("<d", float(num))
+    if iteration == 0:
+        warm = rd(s["xFreeBytesRemaining"])
+    assert rd(s["xFreeBytesRemaining"]) == warm < available
+print("Unified newlib / FreeRTOS heap, decimal cache charged bytes", available - warm)
+
 def nvic_read(uc, access, address, size, value, data):
     uc.mem_write(address,bytes([uc.mem_read(address,1)[0] & 0xf8]))
 start()
@@ -417,10 +447,10 @@ assert run("HAL_GetWifiStrength") == 0
 
 # Before association lwIP must point to the persistent OBK device name.
 device = b"OpenRDA-test\0"
-u.mem_write(0x197000, device)
+u.mem_write(0x20000000, device)
 wr(s["g_configInitialized"], 1)
-run("CFG_SetDeviceName", 0x197000)
-run("HAL_ConnectToWiFi", 0x197000, 0, 0, stop=["xTaskCreate"])
+run("CFG_SetDeviceName", 0x20000000)
+run("HAL_ConnectToWiFi", 0x20000000, 0, 0, stop=["xTaskCreate"])
 assert stopped == "xTaskCreate"
 run("connectTask", 0, stop=["rda59xx_sta_connect"])
 assert stopped == "rda59xx_sta_connect"
@@ -470,7 +500,7 @@ print("lwIP TCP/UDP socket metrics, close and reuse OK, capacity", capacity)
 # Run one daemon message with real FreeRTOS queues and the OBK callback.
 # Only the WLAND radio task and the wait between messages are simulated.
 daemon = rd(s["daemon_queue"])
-msg = 0x197000
+msg = 0x20000000
 def daemon_step(uc, addr, size, name):
     if name == "rda_queue_recv" and trace.count(name) == 2:
         uc.reg_write(UC_ARM_REG_PC, 0x18004001)

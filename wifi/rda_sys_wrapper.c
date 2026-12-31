@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <FreeRTOS.h>
 #include <task.h>
@@ -543,20 +544,6 @@ int __wrap_puts(const char *s)
     return __wrap_printf("%s\n", s);
 }
 
-void *_sbrk(ptrdiff_t increment)
-{
-    extern char end[], __LibcLimit[];
-    static char *next = end;
-    char *old = next;
-    if (increment > (ptrdiff_t)((uintptr_t)__LibcLimit - (uintptr_t)old) ||
-        increment < -(ptrdiff_t)((uintptr_t)old - (uintptr_t)end)) {
-        errno = ENOMEM;
-        return (void *)-1;
-    }
-    next += increment;
-    return old;
-}
-
 void *__wrap_calloc(size_t n, size_t size)
 {
     if (size && n > SIZE_MAX / size)
@@ -595,4 +582,43 @@ void* __wrap_malloc(unsigned int size)
 void __wrap_free(void* mem)
 {
     vPortFree(mem);
+}
+
+/* --wrap=malloc and friends only cover the public API. Newlib also calls
+ * the _r functions directly, e.g. from strtod. Keep one allocation domain
+ * so that pointers can cross either API and the heap metrics include both. */
+static void *newlib_result(struct _reent *r, void *ptr)
+{
+    if (!ptr && r)
+        r->_errno = ENOMEM;
+    return ptr;
+}
+
+void *_malloc_r(struct _reent *r, size_t size)
+{
+    return newlib_result(r, pvPortMalloc(size ? size : 1));
+}
+
+void *_calloc_r(struct _reent *r, size_t n, size_t size)
+{
+    if (!n || !size)
+        return _malloc_r(r, 1);
+    return newlib_result(r, __wrap_calloc(n, size));
+}
+
+void *_realloc_r(struct _reent *r, void *ptr, size_t size)
+{
+    if (!ptr)
+        return _malloc_r(r, size);
+    if (!size) {
+        vPortFree(ptr);
+        return NULL;
+    }
+    return newlib_result(r, pvPortRealloc(ptr, size));
+}
+
+void _free_r(struct _reent *r, void *ptr)
+{
+    (void)r;
+    vPortFree(ptr);
 }

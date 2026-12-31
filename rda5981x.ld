@@ -158,17 +158,16 @@ SECTIONS
 
     __IramLeftLen = __StackLimit - __IramLeft;
 	
-    /* heap_5 owns spare IRAM and the lower DRAM. Reserve 8 KiB for
-       newlib's internal allocations. Leave radio memory untouched. */
+    /* All allocation, including newlib's reentrant entry points, uses
+       heap_5. Fail the link if a separate program break is pulled back in. */
+    ASSERT(!DEFINED(_sbrk) && !DEFINED(_sbrk_r), "RDA5981 has no separate libc heap")
     .heap (NOLOAD) :
     {
         __HeapBase = .;
-        . += LENGTH(DRAM) - 8K;
+        . += LENGTH(DRAM);
         __HeapLimit = .;
         end = .;
         __end__ = .;
-        . += 8K;
-        __LibcLimit = .;
     } > DRAM
 
     .ARM.attributes 0 : { *(.ARM.attributes) }

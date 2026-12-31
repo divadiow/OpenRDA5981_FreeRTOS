@@ -233,12 +233,22 @@ class Board:
         self.low, self.high = ENV, 0xFE000
         self.events.clear()
         cursor = 637  # bytes in the first HTTP packet after its headers
-        req, body = 0x197000, 0x197200
-        u.reg_write(UC_ARM_REG_SP, 0x196FF0)
 
         incoming = bytearray()
         outgoing = bytearray()
         client = "uxCriticalNesting" in s
+
+        # Reserve real FreeRTOS memory for the synthetic 4 KiB HTTP stack
+        # and request buffers. The upper 8 KiB is no longer a spare region.
+        stack = 0x196000
+        if client:
+            u.reg_write(UC_ARM_REG_R0, 8192)
+            u.reg_write(UC_ARM_REG_LR, BASE + APP + 1)
+            self.run(s["pvPortMalloc"] | 1, BASE + APP)
+            stack = u.reg_read(UC_ARM_REG_R0)
+            assert stack and stack % 8 == 0
+        req, body = stack + 4096, stack + 4608
+        u.reg_write(UC_ARM_REG_SP, req - 16)
 
         # Mbed malloc takes an RTX lock, which requires a running kernel.
         free_blocks = list(range(0x190000, 0x194000, 512))
@@ -256,7 +266,11 @@ class Board:
                 del incoming[:result]
             elif name == "lwip_recv":
                 chunk = image[cursor : cursor + min(713, c)]
-                assert chunk and (body <= b < body + 1024 or 0x190000 <= b < 0x197000), hex(b)
+                assert chunk and (
+                    body <= b < body + 1024
+                    or stack <= b < req
+                    or (not client and 0x190000 <= b < 0x194000)
+                ), hex(b)
                 uc.mem_write(b, chunk)
                 result = len(chunk)
                 cursor += result
@@ -304,16 +318,16 @@ class Board:
             incoming.extend(packet)
             outgoing.clear()
             u.mem_write(req, struct.pack("<III", 3, 0, 0))
-            u.mem_write(0x196000, b"\xa5" * 4096)
-            u.reg_write(UC_ARM_REG_SP, 0x197000)
+            u.mem_write(stack, b"\xa5" * 4096)
+            u.reg_write(UC_ARM_REG_SP, req)
             u.reg_write(UC_ARM_REG_R0, req)
             u.reg_write(UC_ARM_REG_LR, BASE + APP + 1)
             self.run(s["tcp_client_thread"] | 1, s["rtos_suspend_thread"])
             assert not incoming and u.mem_read(req + 8, 1) == b"\x01"
             assert outgoing.startswith(b"HTTP/1.1 " + status), outgoing[:80]
-            used = len(bytes(u.mem_read(0x196000, 4096)).lstrip(b"\xa5"))
+            used = len(bytes(u.mem_read(stack, 4096)).lstrip(b"\xa5"))
             assert used < 4096
-            u.reg_write(UC_ARM_REG_SP, 0x196FF0)
+            u.reg_write(UC_ARM_REG_SP, req - 16)
             return used
 
         def post(path, initial, total):

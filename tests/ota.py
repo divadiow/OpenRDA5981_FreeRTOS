@@ -69,7 +69,7 @@ def check_ota(cpu, symbols, filename, raw):
         cursor, stream, status, fail_at = initial, data, 0, failed_page
         writes.clear()
         errors.clear()
-        req, body = 0x197000, 0x197200
+        req, body = 0x20000000, 0x20000200
         # 32-bit http_request_t fields bodystart, bodylen and contentLength.
         cpu.mem_write(req + 220, struct.pack('<III', body, initial, declared or len(data)))
         cpu.mem_write(body, data[:initial])
