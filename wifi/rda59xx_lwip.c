@@ -351,7 +351,7 @@ err_t rda59xx_sta_netif_init(struct netif *netif)
 
     netif_set_link_callback(&lwip_sta_netif, rda59xx_sta_netif_link_irq);
     netif_set_status_callback(&lwip_sta_netif, rda59xx_sta_netif_status_irq);
-    netifapi_netif_set_default(&lwip_sta_netif);
+    netif_set_default(&lwip_sta_netif);
     return ERR_OK;
 }
 
@@ -393,7 +393,7 @@ err_t rda59xx_ap_netif_init(struct netif *netif)
 
     netif_set_link_callback(&lwip_ap_netif, rda59xx_ap_netif_link_irq);
     if(netif_default == NULL)
-        netifapi_netif_set_default(&lwip_ap_netif);
+        netif_set_default(&lwip_ap_netif);
 
     return ERR_OK;
 }

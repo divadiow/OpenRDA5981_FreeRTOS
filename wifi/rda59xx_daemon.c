@@ -48,7 +48,8 @@ unsigned char g_airkiss_connect_flag = 0;
 static rda59xx_sta_info r_sta_info;
 static rda59xx_bss_info r_bss_info;
 static rda59xx_ap_info r_ap_info;
-static wifi_event_cb_t wifi_event_cb = NULL;
+static void notify_none(WIFI_EVENT evt, void *arg) {}
+static wifi_event_cb_t wifi_event_cb = notify_none;
 sys_sem_t lwip_sta_netif_linked;
 sys_sem_t lwip_sta_netif_has_addr;
 sys_sem_t lwip_ap_netif_linked;
@@ -69,10 +70,12 @@ r_s32 rda59xx_send_wland_msg(rda_msg *msg, r_u32 wait_time)
     r_void *msg_sem = NULL;
 
     msg_sem = rda_sem_create(0);
+    if (!msg_sem) return ERR_DEVICE;
     msg->arg3 = (r_u32)msg_sem;
     res = rda_queue_send(wland_queue, (r_u32)msg, 1000);
-    res = rda_sem_wait(msg_sem, wait_time);
-    res = rda_sem_delete(msg_sem);
+    if (res == R_NOERR)
+        res = rda_sem_wait(msg_sem, wait_time);
+    rda_sem_delete(msg_sem);
 
     return res;
 }
@@ -84,10 +87,12 @@ static r_s32 rda59xx_send_daemon_msg(rda_msg *msg, r_u32 wait_time)
     r_void *msg_sem = NULL;
 
     msg_sem = rda_sem_create(0);
+    if (!msg_sem) return ERR_DEVICE;
     msg->arg3 = (r_u32)msg_sem;
     res = rda_queue_send(daemon_queue, (r_u32)msg, 1000);
-    res = rda_sem_wait(msg_sem, wait_time);
-    res = rda_sem_delete(msg_sem);
+    if (res == R_NOERR)
+        res = rda_sem_wait(msg_sem, wait_time);
+    rda_sem_delete(msg_sem);
 
     return res;
 }
@@ -121,7 +126,7 @@ r_void rda59xx_sta_get_bss_info(rda59xx_bss_info *bss_info)
 static r_s32 rda59xx_sta_init(struct netif *netif)
 {
     static r_u32 init_flag = 0;
-    int netif_no = 0;
+    static int netif_no = 0;
     if(init_flag == 1)
         return R_NOERR;
     //rda_netif.netif_no = 0;
@@ -152,7 +157,7 @@ static r_s32 rda59xx_ap_init(struct netif *netif)
 
     if(init_flag == 1)
         return R_NOERR;
-    int netif_no = 1;
+    static int netif_no = 1;
     //rda_netif.netif_no = 1;
     sys_sem_new(&lwip_ap_netif_linked, 0);
 
@@ -293,7 +298,8 @@ static r_s32 rda59xx_sta_connect_internal(rda59xx_sta_info *sta_info, bool rc)
                 goto reconn;
             }
         } else {
-            netifapi_netif_set_addr(&lwip_sta_netif, &(r_sta_info.ip), &(r_sta_info.netmask), &(r_sta_info.gateway));
+            ip4_addr_t ip = {r_sta_info.ip}, mask = {r_sta_info.netmask}, gateway = {r_sta_info.gateway};
+            netifapi_netif_set_addr(&lwip_sta_netif, &ip, &mask, &gateway);
         }
 
         if (!rda59xx_get_netif_ip(&lwip_sta_netif)) {
@@ -350,8 +356,7 @@ r_s32 rda59xx_sta_connect(rda59xx_sta_info *sta_info)
     WIFISTACK_PRINT("rda59xx_sta_connect!\r\n");
     msg.type = DAEMON_STA_CONNECT;
     msg.arg1 = (r_u32)sta_info;
-    rda59xx_send_daemon_msg(&msg, RDA_WAIT_FOREVER);
-    return 0;
+    return rda59xx_send_daemon_msg(&msg, RDA_WAIT_FOREVER);
 }
 
 #ifndef DELETE_HFILOP_CODE
@@ -379,6 +384,7 @@ static r_s32 rda59xx_ap_enable_internal(rda59xx_ap_info *ap_info)
 
     r_memcpy(&r_ap_info, ap_info, sizeof(rda59xx_ap_info));
     res = rda59xx_ap_init(&lwip_ap_netif);
+    if (res != R_NOERR) return res;
     netifapi_netif_set_addr(&lwip_ap_netif, (ip_addr_t *)&(r_ap_info.ip), (ip_addr_t *)&(r_ap_info.netmask), (ip_addr_t *)&(r_ap_info.gateway));
 
     msg.type = RDA59XX_WLAND_AP_START;
@@ -396,7 +402,7 @@ static r_s32 rda59xx_ap_enable_internal(rda59xx_ap_info *ap_info)
     dhcps_set_addr_pool(1, (ip_addr_t *)&(r_ap_info.dhcps), (ip_addr_t *)&(r_ap_info.dhcpe));
     dhcps_init(&lwip_ap_netif);
 
-    return res;
+    return R_NOERR;
 }
 
 r_s32 rda59xx_ap_enable(rda59xx_ap_info *ap_info)
@@ -404,9 +410,8 @@ r_s32 rda59xx_ap_enable(rda59xx_ap_info *ap_info)
     rda_msg msg;
     msg.type = DAEMON_AP_ENABLE;
     msg.arg1 = (r_u32)ap_info;
-    rda59xx_send_daemon_msg(&msg, RDA_WAIT_FOREVER);
-
-    return 0;
+    if (rda59xx_send_daemon_msg(&msg, RDA_WAIT_FOREVER) != R_NOERR) return ERR_SEND_MSG;
+    return (module_state & STATE_AP) ? R_NOERR : ERR_CONNECTION;
 }
 
 static r_s32 rda59xx_ap_disable_internal()
@@ -591,7 +596,7 @@ static r_void rda59xx_daemon(r_void *arg)
                     break;
                 }
                 res = rda59xx_ap_enable_internal((rda59xx_ap_info*)msg.arg1);
-                module_state |= STATE_AP;
+                if (res == R_NOERR) module_state |= STATE_AP;
                 rda_sem_release((r_void *)msg.arg3);
                 break;
             case DAEMON_AP_DISABLE:
@@ -643,7 +648,7 @@ r_s32 rda59xx_wifi_init()
 
 r_s32 rda59xx_wifi_set_event_cb(wifi_event_cb_t cb)
 {
-    wifi_event_cb = cb;
+    wifi_event_cb = cb ? cb : notify_none;
     return R_NOERR;
 }
 
