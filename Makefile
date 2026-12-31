@@ -6,7 +6,8 @@ AR=$(PREFIX)-ar
 LD=$(PREFIX)-ld
 OBJCOPY=$(PREFIX)-objcopy
 
-SRC_DIR=src
+OBK_DIR ?= ../..
+APP_VERSION ?= dev
 BUILD_DIR=build
 BIN_DIR=bin
 
@@ -94,12 +95,12 @@ SRC_C = \
   lwip/contrib/ports/freertos/sys_arch.c
 
 SRC_CPP =
-SRC_S = ./startup/startup_rda5981x.S
+SRC_S = startup/startup_rda5981x.S
 TARGET = $(BIN_DIR)/app.elf
 
 CFLAGS = -Os -mcpu=cortex-m4 -mthumb -mthumb-interwork \
   -mlittle-endian -mfpu=fpv4-sp-d16 -mfloat-abi=softfp \
-  -fno-lto -ffunction-sections -fdata-sections -MMD \
+  -fno-lto -ffunction-sections -fdata-sections -MMD -MP \
   -DTARGET_UNO_91H -DRDA5981x -DRDA5991H_HW_VER=4 \
   -DDEVICE_SERIAL=1 -DTARGET_FLASH_CMSIS_ALGO=1 -DDEVICE_FLASH=1 \
   -DDEVICE_SPI=1 -DDEVICE_STDIO_MESSAGES=1 -DDEVICE_PORTIN \
@@ -112,7 +113,7 @@ CFLAGS = -Os -mcpu=cortex-m4 -mthumb -mthumb-interwork \
 
 CPPFLAGS = $(CFLAGS)
 
-LDFLAGS = -Wl,--wrap=printf -Wl,--wrap=vfprintf \
+LDFLAGS = -Wl,--wrap=printf -Wl,--wrap=puts \
   -Wl,--wrap=malloc -Wl,--wrap=free -Wl,--wrap=realloc \
   -Trda5981x.ld -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 \
   -mfloat-abi=softfp -specs=nano.specs -specs=nosys.specs \
@@ -120,43 +121,37 @@ LDFLAGS = -Wl,--wrap=printf -Wl,--wrap=vfprintf \
   -Wl,--print-memory-usage -L./wifi/lib/TOOLCHAIN_GCC_ARM \
   -Wl,--gc-sections -lwifi_sta_ap -lm
   
-include /mnt/c/sourcecodes/openbk7231t_app/platforms/RDA5981_ALT/OpenBeken.mk
+include $(OBK_DIR)/platforms/RDA5981_ALT/OpenBeken.mk
 
-OBJ_C = $(patsubst %.c,$(BUILD_DIR)/%.o,$(SRC_C))
-OBJ_CPP = $(patsubst %.cpp,$(BUILD_DIR)/%.o,$(SRC_CPP))
-OBJ_S  = $(patsubst %.S,$(BUILD_DIR)/%.O,$(SRC_S))
+# Keep all objects under this SDK, including sources from the parent checkout.
+OBJ = $(patsubst %.c,$(BUILD_DIR)/%.o,$(SRC_C)) \
+      $(patsubst $(OBK_DIR)/%.c,$(BUILD_DIR)/app/%.o,$(APP_SRC)) \
+      $(patsubst %.S,$(BUILD_DIR)/%.o,$(SRC_S))
 
-OBJ_LIST := $(OBJ_C) $(OBJ_CPP)
-OBJ_S_LIST := $(OBJ_S)
-
-
-.PHONY: all dirs clean
-
-all: dirs $(TARGET)
-
-dirs:
-	@mkdir -p $(BUILD_DIR) $(BIN_DIR)
+.PHONY: all clean
+all: $(TARGET) $(BIN_DIR)/app.bin
 
 $(BUILD_DIR)/%.o: %.c
-	@mkdir -p $(dir $@)
-	@echo "build_c $@"
+	@mkdir -p $(@D)
 	@$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/%.o: %.cpp
-	@mkdir -p $(dir $@)
-	$(CXX) $(CPPFLAGS) -c $< -o $@
+$(BUILD_DIR)/app/%.o: $(OBK_DIR)/%.c
+	@mkdir -p $(@D)
+	@$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/%.O: %.S
-	@mkdir -p $(dir $@)
-	$(AS) -mcpu=cortex-m4 -mthumb -mthumb-interwork \
-	  -mlittle-endian -mfpu=fpv4-sp-d16 -mfloat-abi=softfp -c $< -o $@
+$(BUILD_DIR)/%.o: %.S
+	@mkdir -p $(@D)
+	@$(CC) $(CFLAGS) -c $< -o $@
 
-$(TARGET): $(OBJ_LIST) $(OBJ_S_LIST)
-	$(CC) $(OBJ_LIST) $(OBJ_S_LIST) $(LDFLAGS) -o $@
-	$(OBJCOPY) -O binary -S $@ $(BIN_DIR)/app.bin
-	python3 ota_lzma/image_pack_firmware.py $(BIN_DIR)/app.bin 1.0.0 0
-	cp ota_lzma/bootloader.bin $(BIN_DIR)/app_full.bin
-	dd conv=notrunc bs=1K if=$(BIN_DIR)/app_fwpacked.bin of=$(BIN_DIR)/app_full.bin seek=8
+$(OBJ): Makefile $(OBK_DIR)/platforms/RDA5981_ALT/OpenBeken.mk $(OBK_DIR)/platforms/obk_main.mk
+$(TARGET): $(OBJ) rda5981x.ld wifi/lib/TOOLCHAIN_GCC_ARM/libwifi_sta_ap.a
+	@mkdir -p $(@D)
+	@$(CC) $(OBJ) $(LDFLAGS) -o $@
+
+$(BIN_DIR)/app.bin: $(TARGET)
+	$(OBJCOPY) -O binary -S $< $@
 
 clean:
 	rm -rf $(BUILD_DIR) $(BIN_DIR)
+
+-include $(OBJ:.o=.d)
