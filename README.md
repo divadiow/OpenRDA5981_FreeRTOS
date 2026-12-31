@@ -22,4 +22,17 @@ With Unicorn 2.1.4 installed, run this from the application directory after buil
 python3 sdk/OpenRDA5981_FreeRTOS/tests/smoke.py sdk/OpenRDA5981_FreeRTOS output/freertos-test/OpenRDA5981_ALT_freertos-test_ota.img
 ```
 
-The tests run compiled ARM code with simulated peripherals. Boot on hardware, Wi-Fi association and the ROM flash routines still need board testing. The separate `_ota.img` uses the Mbed bootloader layout. Upload staging is tested in simulation. Bootloader installation and recovery still need a hardware test. Use the existing `OpenRDA5981` target for the Mbed build.
+## OTA round trip
+
+Build both targets in the same checkout and supply your own 64 KiB RDA5981 ROM dump. The test checks the expected revision by SHA-256. The dump is not distributed with the SDK.
+
+```sh
+make OpenRDA5981 APP_VERSION=1.18.999
+python3 sdk/OpenRDA5981_FreeRTOS/tests/bootloader.py /path/to/rom.bin \
+  output/1.18.999/OpenRDA5981_1.18.999.bin \
+  output/freertos-test/OpenRDA5981_ALT_freertos-test.bin --extended
+```
+
+The test reads the matching ELFs, raw application binaries and adjacent `_ota.img` files. It runs the ROM, the serial image’s Ali bootloader, and startup to each OS scheduler on a simulated 1 MiB NOR. It then calls the linked HTTP parser for `/api/ota` and `/api/reboot`, saves pending configuration and runs the reset routine. It checks both installs byte for byte, cold boots and cross-OS EasyFlash reads. The bootloader accepts up to 0x5D000 compressed bytes plus a 36-byte header.
+
+`--extended` adds invalid CRC, interrupted upload, resets between flash commands during installation, and size boundary cases. The model uses ideal flash operations, a fresh CPU on reset, simulated peripherals and socket input, and a synthetic task context for HTTP. It skips task scheduling, radio operation and real-time delays. It cannot predict behaviour during a voltage dip or interrupted sector erase. Keep a serial recovery path and a full backup for hardware tests.

@@ -8,13 +8,14 @@ from unicorn import UC_HOOK_CODE
 from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_SP
 
 START, END = 0x95000, 0xF4000
+MAX_IMAGE = 36 + 0x5D000  # Ali bootloader checks compressed size excluding the header
 
 
 def check_ota(cpu, symbols, filename, raw):
     image = pathlib.Path(filename).read_bytes()
     magic, version, crc, size = struct.unpack_from('<I24sII', image)
     assert magic == 0xAEAE and size == len(image) - 36
-    assert len(image) <= END - START and len(raw) <= START - 0x4000
+    assert len(image) <= MAX_IMAGE <= END - START and len(raw) <= START - 0x4000
     assert int(version.rstrip(b'\0')) == zlib.crc32(raw) ^ 0xffffffff
     assert crc == zlib.crc32(image[36:]) ^ 0xffffffff
     assert lzma.decompress(image[36:], format=lzma.FORMAT_ALONE) == raw
@@ -83,7 +84,10 @@ def check_ota(cpu, symbols, filename, raw):
             assert not errors and status == 1 and writes[-1] == 0
             assert cursor == len(data) and flash[:cursor] == data
 
-    upload(image, 400, declared=END-START+1)
+    oversized = bytearray(image.ljust(MAX_IMAGE+1, b"\xff"))
+    struct.pack_into("<II", oversized, 28, zlib.crc32(oversized[36:]) ^ 0xffffffff, len(oversized)-36)
+    upload(bytes(oversized), 400)
+    assert not writes
     upload(b'XX' + image[2:], 400)
     assert not writes
     upload(image[:4123], 400, declared=len(image))

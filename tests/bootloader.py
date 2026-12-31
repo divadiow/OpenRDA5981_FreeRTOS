@@ -1,0 +1,412 @@
+"""Exercise both linked OTA handlers, the device ROM and Ali bootloader in Unicorn."""
+
+import argparse
+import hashlib
+import struct
+import subprocess
+import zlib
+from pathlib import Path
+
+from unicorn import (
+    UC_ARCH_ARM,
+    UC_HOOK_CODE,
+    UC_HOOK_MEM_READ,
+    UC_HOOK_MEM_WRITE,
+    UC_MODE_MCLASS,
+    UC_MODE_THUMB,
+    UC_PROT_EXEC,
+    UC_PROT_READ,
+    Uc,
+)
+from unicorn.arm_const import (
+    UC_ARM_REG_LR,
+    UC_ARM_REG_PC,
+    UC_ARM_REG_R0,
+    UC_ARM_REG_SP,
+    UC_CPU_ARM_CORTEX_M4,
+)
+
+BASE, SPI = 0x18000000, 0x17FFF000
+BOOT, HEADER, APP, OTA, ENV = 0x1000, 0x3000, 0x4000, 0x95000, 0xF4000
+LIMIT = 0x5D000
+ROM_HASH = "ca9b97c2a80a66ec70caabdc425c8bccc12696f64248860ee6309d11ee3a28d7"
+
+
+def crc(data):
+    return zlib.crc32(data) ^ 0xFFFFFFFF
+
+
+class Firmware:
+    def __init__(self, name, serial, elf):
+        self.name = name
+        self.serial = serial.read_bytes()
+        self.raw = self.serial[APP - BOOT :]
+        self.image = serial.with_name(serial.stem + "_ota.img").read_bytes()
+        self.symbols = {}
+        for line in subprocess.check_output(
+            ["arm-none-eabi-nm", "-n", "-S", elf], text=True
+        ).splitlines():
+            fields = line.split()
+            if len(fields) in (3, 4):
+                self.symbols[fields[-1]] = int(fields[0], 16)
+                if fields[-1] == "g_cfg":
+                    self.cfg_size = int(fields[1], 16)
+        assert self.raw == elf.with_suffix(".bin").read_bytes()
+        assert len(self.raw) <= OTA - APP
+        assert struct.unpack_from("<III", self.serial, HEADER - BOOT + 28) == (
+            BASE + APP,
+            len(self.raw),
+            crc(self.raw),
+        )
+        assert struct.unpack_from("<II", self.raw) == (
+            self.symbols["__StackTop"],
+            self.symbols["Reset_Handler"] | 1,
+        )
+        magic, version, checksum, length = struct.unpack_from("<I24sII", self.image)
+        assert magic == 0xAEAE and int(version.rstrip(b"\0")) == crc(self.raw)
+        assert crc(self.image[36:]) == checksum and length == len(self.image) - 36 <= LIMIT
+
+
+class Board:
+    """Fresh CPU for each reset. Only the SPI NOR contents persist."""
+
+    def __init__(self, rom, flash):
+        u = self.cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
+        u.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_M4)
+        u.mem_map(0, len(rom), UC_PROT_READ | UC_PROT_EXEC)
+        u.mem_write(0, rom)
+        # Only the SPI command handler programs or erases the backing store.
+        u.mem_map(BASE, len(flash))
+        u.mem_write(BASE, flash)
+        for addr, size in [
+            (0x100000, 0x20000),
+            (0x180000, 0x18000),
+            (0x40000000, 0x12000),
+            (0x40013000, 0x1000),
+            (0x40015000, 0x11B000),
+            (0x40181000, 4096),
+            (0xE000E000, 0x2000),
+        ]:
+            u.mem_map(addr, size)
+        self.initial = flash
+        self.fifo = bytearray()
+        self.wel = False
+        self.events = []
+        self.uart = bytearray()
+        self.calls = []
+        self.snapshots = {}
+        self.low, self.high = HEADER, OTA + 4096
+        # Normal flash boot, hardware revision 4, UART transmitter idle.
+        u.mem_write(0x40000040, struct.pack("<I", BASE + BOOT + 4))
+        u.mem_write(0x40001028, struct.pack("<I", 3 << 16))
+        self.spi_regs = {}
+        self.uart_regs = {0x20: 1 << 18}
+        u.mmio_map(SPI, 4096, self.read_reg, self.spi_regs, self.spi, None)
+        u.mmio_map(0x40012000, 4096, self.read_reg, self.uart_regs, self.tx, None)
+        # Reads of the cache flush request register return complete.
+        u.mmio_map(0x40014000, 4096, self.read_reg, {}, lambda *args: None, None)
+        u.hook_add(UC_HOOK_CODE, self.jump, begin=0xABF4, end=0xABF4)
+
+    @staticmethod
+    def read_reg(u, offset, size, regs):
+        return regs.get(offset, 0)
+
+    def tx(self, u, offset, size, value, data):
+        if offset == 0 and not self.uart_regs.get(0x0C, 0) & 0x80:
+            self.uart.append(value & 255)
+        self.uart_regs[offset] = value
+
+    def jump(self, u, pc, size, data):
+        self.calls.append(u.reg_read(UC_ARM_REG_R0))
+
+    def spi(self, u, addr, size, value, data):
+        if addr == 8:
+            assert size == 1 and len(self.fifo) < 256
+            self.fifo.append(value)
+            return
+        if addr:
+            self.spi_regs[addr] = value
+            return
+        assert size == 4
+        offset, cmd = divmod(value, 256)
+        if cmd == 6:
+            self.wel = True
+            return
+        if cmd == 5:
+            self.spi_regs[16] = 2 if self.wel else 0
+            return
+        assert self.wel and cmd in (2, 0x20, 0xD8), hex(value)
+        self.wel = False
+        if cmd == 2:
+            n = self.spi_regs[4] >> 8
+            assert n == len(self.fifo) and 0 < n <= 256 - offset % 256
+            old = u.mem_read(BASE + offset, n)
+            payload = bytes(a & b for a, b in zip(old, self.fifo))
+            self.fifo.clear()
+        else:
+            n = 4096 if cmd == 0x20 else 65536
+            assert offset % n == 0
+            payload = b"\xff" * n
+        assert self.low <= offset and offset + n <= self.high, (hex(offset), n)
+        u.mem_write(BASE + offset, payload)
+        self.events.append((cmd, offset))
+        # Capture the actual NOR state after specific completed commands.
+        if cmd == 2 and offset in (OTA + 0x4000, APP + 0x10000, HEADER):
+            self.snapshots.setdefault(offset, self.flash())
+
+    def flash(self):
+        result = bytes(self.cpu.mem_read(BASE, len(self.initial)))
+        assert result[: self.low] == self.initial[: self.low]
+        assert result[self.high :] == self.initial[self.high :]
+        return result
+
+    def run(self, start, stop):
+        u = self.cpu
+        try:
+            u.emu_start(start, stop, timeout=120_000_000)
+            assert u.reg_read(UC_ARM_REG_PC) == stop
+        except Exception:
+            print(
+                "Stopped at",
+                hex(u.reg_read(UC_ARM_REG_PC)),
+                "LR",
+                hex(u.reg_read(UC_ARM_REG_LR)),
+                "UART",
+                self.uart[-120:],
+                "last SPI commands",
+                self.events[-3:],
+            )
+            raise
+
+    def boot(self, target, install=False, cleanup=False):
+        u, s = self.cpu, target.symbols
+        sp, entry = struct.unpack("<II", u.mem_read(0, 8))
+        u.reg_write(UC_ARM_REG_SP, sp)
+        self.run(entry, s["SystemInit"])
+        # Mbed can request a second trip through ROM during early startup.
+        pair = [0x18001091, s["Reset_Handler"] | 1]
+        assert self.calls == pair or (target.name == "Mbed" and self.calls == pair * 2), self.calls
+        assert u.reg_read(UC_ARM_REG_SP) == s["__StackTop"]
+        flash = self.flash()
+        assert flash[APP : APP + len(target.raw)] == target.raw
+        start = s["__data_start__"]
+        n = s["__data_end__"] - start
+        assert u.mem_read(start, n) == u.mem_read(s["__etext"], n)
+        assert b"booting..." in self.uart and b"Error" not in self.uart
+        if install:
+            assert b"done" in self.uart
+            magic, version, address, length, checksum = struct.unpack_from("<I16sIII", flash, HEADER)
+            assert magic == 0xEAEA and address == BASE + APP and version == target.image[4:20]
+            assert length == OTA - APP and checksum == crc(flash[APP:OTA])
+            assert flash[OTA : OTA + 4096] == b"\xff" * 4096
+            assert self.events[-1] == (0x20, OTA)
+        elif cleanup:
+            assert self.events == [(0x20, OTA)]
+            assert flash[OTA : OTA + 4096] == b"\xff" * 4096
+        else:
+            assert not self.events and self.initial == flash
+
+        # Model the implemented five NVIC priority bits for the FreeRTOS port.
+        def nvic(uc, access, addr, size, value, data):
+            uc.mem_write(addr, bytes([uc.mem_read(addr, 1)[0] & 0xF8]))
+
+        u.hook_add(UC_HOOK_MEM_READ, nvic, begin=0xE000E400, end=0xE000E400)
+        stop = "prvPortStartFirstTask" if "uxCriticalNesting" in s else "osKernelStart"
+        self.run(s["SystemInit"] | 1, s[stop])
+        assert self.flash() == flash
+        print(
+            target.name,
+            "installed" if install else "booted",
+            hex(s["Reset_Handler"]),
+            stop,
+            hex(s[stop]),
+            len(self.events),
+            "flash operations",
+        )
+        return flash
+
+    def application(self, source, image, expected=None):
+        # Dispatch requests on a synthetic task stack after scheduler setup.
+        # Stand in for socket traffic, delays, logging and response output.
+        u, s = self.cpu, source.symbols
+        self.initial = self.flash()
+        self.low, self.high = ENV, 0xFE000
+        self.events.clear()
+        cursor = 637  # bytes in the first HTTP packet after its headers
+        req, body = 0x197000, 0x197200
+        u.reg_write(UC_ARM_REG_SP, 0x196FF0)
+
+        # Mbed malloc takes an RTX lock, which requires a running kernel.
+        free_blocks = list(range(0x190000, 0x194000, 512))
+
+        def service(uc, pc, size, name):
+            nonlocal cursor
+            a, b, c = (uc.reg_read(UC_ARM_REG_R0 + i) for i in range(3))
+            result = 0
+            if name == "lwip_recv":
+                chunk = image[cursor : cursor + min(713, c)]
+                assert chunk and (body <= b < body + 1024 or 0x190000 <= b < 0x197000), hex(b)
+                uc.mem_write(b, chunk)
+                result = len(chunk)
+                cursor += result
+            elif name == "WiFI_GetMacAddress":
+                uc.mem_write(a, bytes.fromhex("021122334455"))
+            elif name == "rda_mutex_create":
+                result = 1
+            elif name == "malloc":
+                assert a <= 512, a
+                result = free_blocks.pop()
+            elif name == "free":
+                assert a not in free_blocks and 0x190000 <= a < 0x194000
+                free_blocks.append(a)
+            elif name == "http_rest_error":
+                raise AssertionError(("upload failed", b, cursor))
+            uc.reg_write(UC_ARM_REG_R0, result)
+            uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
+
+        locks = ("rda_mutex_create", "rda_mutex_wait", "rda_mutex_realease") if "osDelay" in s else ()
+        for name in locks + (
+            "WiFI_GetMacAddress",
+            "lwip_recv",
+            "addLogAdv",
+            "http_rest_error",
+            "http_setup",
+            "hprintf255",
+            "poststr",
+            "osDelay",
+            "vTaskDelay",
+            "malloc",
+            "free",
+        ):
+            if name in s:
+                u.hook_add(UC_HOOK_CODE, service, name, begin=s[name], end=s[name])
+
+        def call(name):
+            u.reg_write(UC_ARM_REG_R0, req)
+            u.reg_write(UC_ARM_REG_LR, BASE + APP + 1)
+            self.run(s[name] | 1, BASE + APP)
+
+        def post(path, initial, total):
+            head = f"POST /api/{path} HTTP/1.1\r\nContent-Length: {total}\r\n\r\n".encode()
+            packet = head + initial
+            assert len(packet) < 1024
+            u.mem_write(body, packet.ljust(1024, b"\0"))
+            # 32-bit http_request_t receive and reply buffers.
+            u.mem_write(req, bytes(260))
+            u.mem_write(req, struct.pack("<III", body, len(packet), 1024))
+            u.mem_write(req + 236, struct.pack("<III", 0x197800, 0, 1024))
+            call("HTTP_ProcessPacket")
+
+        call("CFG_InitAndLoad")
+        if expected is None:
+            u.mem_write(req, b"OTA-round-trip\0")
+            call("CFG_SetWiFiSSID")
+            call("CFG_Save_IfThereArePendingChanges")
+        else:
+            assert not self.events
+            assert bytes(u.mem_read(s["g_cfg"], source.cfg_size)) == expected
+            print(source.name, "loaded matching", len(expected), "byte EasyFlash configuration")
+        if image is None:
+            return
+        self.initial = self.flash()
+        self.low, self.high = OTA, ENV
+        self.events.clear()
+        # mainConfig_t.otaCounter is a 16-bit field at offset 18.
+        old_count = struct.unpack("<H", u.mem_read(s["g_cfg"] + 18, 2))[0]
+        call("init_rest")
+        post("ota", image[:cursor], len(image))
+        assert int.from_bytes(u.mem_read(s["g_cfg_pendingChanges"], 4), "little") == 1
+        post("reboot", b"", 0)
+        assert int.from_bytes(u.mem_read(s["g_reset"], 4), "little") == 3
+        self.initial = self.flash()
+        count = len(self.events)
+        if "uxCriticalNesting" in s:
+            assert self.events[-1] == (2, OTA)
+        self.low, self.high = ENV, 0xFE000
+        call("CFG_Save_IfThereArePendingChanges")
+        assert len(self.events) > count
+        cfg = bytes(u.mem_read(s["g_cfg"], source.cfg_size))
+        assert b"OTA-round-trip" in cfg
+        new_count = struct.unpack_from("<H", cfg, 18)[0]
+        assert new_count == old_count + 1
+        print(source.name, "OTA counter", old_count, "->", new_count)
+        # Advance past the scheduled delay and observe the actual AIRCR write.
+        reset = []
+
+        def aircr(uc, access, addr, size, value, data):
+            reset.append(value)
+            uc.emu_stop()
+
+        u.hook_add(UC_HOOK_MEM_WRITE, aircr, begin=0xE000ED0C, end=0xE000ED0C)
+        u.emu_start(s["HAL_RebootModule"] | 1, 0xFFFFFFFF, timeout=2000000)
+        # Mbed uses VECTRESET after peripheral reset, FreeRTOS uses SYSRESETREQ.
+        bit = 4 if "uxCriticalNesting" in s else 1
+        assert len(reset) == 1 and reset[0] & 0xFFFF0005 == 0x05FA0000 | bit
+        flash = self.flash()
+        assert cursor == len(image) and flash[OTA : OTA + len(image)] == image
+        print(source.name, "staged", cursor, "bytes, reset", hex(reset[0]), count, "flash operations")
+        return flash, cfg
+
+
+def check_limit(rom, source, target, staged):
+    # Keep the original LZMA stream, extend its trailing padding and update
+    # the compressed length and CRC. Only the second case must be ignored.
+    print("Compressed size limit, exactly 0x5d000 and one byte over")
+    for n in (LIMIT, LIMIT + 1):
+        data = bytearray(staged)
+        payload = target.image[36:].ljust(n, b"\xff")
+        data[OTA + 36 : OTA + 36 + n] = payload
+        struct.pack_into("<II", data, OTA + 28, crc(payload), n)
+        Board(rom, bytes(data)).boot(target if n == LIMIT else source, install=n == LIMIT)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("rom", "mbed", "freertos"):
+        parser.add_argument(name, type=Path)
+    parser.add_argument(
+        "--extended",
+        action="store_true",
+        help="also exercise interruptions, damaged uploads and the bootloader size limit",
+    )
+    args = parser.parse_args()
+    if not __debug__:
+        parser.error("Assertions are required, run without -O")
+    rom = args.rom.read_bytes()
+    assert hashlib.sha256(rom).hexdigest() == ROM_HASH, "Expected the 64 KiB revision 4 RDA5981 ROM"
+    mbed = Firmware("Mbed", args.mbed, Path("sdk/OpenRDA5981/.build/OpenBeken.elf"))
+    alt = Firmware("FreeRTOS", args.freertos, Path("sdk/OpenRDA5981_FreeRTOS/bin/app.elf"))
+    assert mbed.serial[: HEADER - BOOT] == alt.serial[: HEADER - BOOT]
+    # Guard partition table and system data with a non-blank pattern.
+    # EasyFlash starts erased and is populated by Mbed.
+    flash = bytearray(bytes(range(256)) * 4096)
+    flash[BOOT:0xFE000] = b"\xff" * (0xFE000 - BOOT)
+    flash[BOOT : BOOT + len(mbed.serial)] = mbed.serial
+    board = Board(rom, bytes(flash))
+    board.boot(mbed)
+    cfg = None
+    for source, target in [(mbed, alt), (alt, mbed)]:
+        staged, cfg = board.application(source, target.image, cfg)
+        loader = Board(rom, staged)
+        installed = loader.boot(target, install=True)
+        if args.extended:
+            print("Interrupted upload and bad compressed CRC must keep", source.name)
+            Board(rom, board.snapshots[OTA + 0x4000]).boot(source)
+            damaged = bytearray(staged)
+            damaged[OTA + 4096] ^= 1
+            Board(rom, bytes(damaged)).boot(source)
+            print("Power loss during programming and after header commit must recover", target.name)
+            for point in (APP + 0x10000, HEADER):
+                recovered = Board(rom, loader.snapshots[point])
+                result = recovered.boot(target, install=point != HEADER, cleanup=point == HEADER)
+                assert result == installed
+            if source is mbed:
+                check_limit(rom, source, target, staged)
+        board = Board(rom, installed)
+        board.boot(target)
+    board.application(mbed, None, cfg)
+    print("Mbed -> FreeRTOS -> Mbed OK")
+
+
+if __name__ == "__main__":
+    main()
