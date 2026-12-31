@@ -236,6 +236,10 @@ class Board:
         req, body = 0x197000, 0x197200
         u.reg_write(UC_ARM_REG_SP, 0x196FF0)
 
+        incoming = bytearray()
+        outgoing = bytearray()
+        client = "uxCriticalNesting" in s
+
         # Mbed malloc takes an RTX lock, which requires a running kernel.
         free_blocks = list(range(0x190000, 0x194000, 512))
 
@@ -243,7 +247,14 @@ class Board:
             nonlocal cursor
             a, b, c = (uc.reg_read(UC_ARM_REG_R0 + i) for i in range(3))
             result = 0
-            if name == "lwip_recv":
+            if name == "lwip_send":
+                outgoing.extend(uc.mem_read(b, c))
+                result = c
+            elif name == "lwip_recv" and incoming:
+                result = min(c, len(incoming))
+                uc.mem_write(b, bytes(incoming[:result]))
+                del incoming[:result]
+            elif name == "lwip_recv":
                 chunk = image[cursor : cursor + min(713, c)]
                 assert chunk and (body <= b < body + 1024 or 0x190000 <= b < 0x197000), hex(b)
                 uc.mem_write(b, chunk)
@@ -265,14 +276,15 @@ class Board:
             uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
 
         locks = ("rda_mutex_create", "rda_mutex_wait", "rda_mutex_realease") if "osDelay" in s else ()
+        if not client:
+            locks += ("http_setup", "hprintf255", "poststr")
         for name in locks + (
             "WiFI_GetMacAddress",
             "lwip_recv",
             "addLogAdv",
             "http_rest_error",
-            "http_setup",
-            "hprintf255",
-            "poststr",
+            "lwip_send",
+            "lwip_close",
             "osDelay",
             "vTaskDelay",
             "malloc",
@@ -286,10 +298,32 @@ class Board:
             u.reg_write(UC_ARM_REG_LR, BASE + APP + 1)
             self.run(s[name] | 1, BASE + APP)
 
+        def request(packet, status):
+            # Run an ALT HTTP client from recv through close. Stop immediately
+            # before it suspends itself for the server to reclaim its task.
+            incoming.extend(packet)
+            outgoing.clear()
+            u.mem_write(req, struct.pack("<III", 3, 0, 0))
+            u.mem_write(0x196000, b"\xa5" * 4096)
+            u.reg_write(UC_ARM_REG_SP, 0x197000)
+            u.reg_write(UC_ARM_REG_R0, req)
+            u.reg_write(UC_ARM_REG_LR, BASE + APP + 1)
+            self.run(s["tcp_client_thread"] | 1, s["rtos_suspend_thread"])
+            assert not incoming and u.mem_read(req + 8, 1) == b"\x01"
+            assert outgoing.startswith(b"HTTP/1.1 " + status), outgoing[:80]
+            used = len(bytes(u.mem_read(0x196000, 4096)).lstrip(b"\xa5"))
+            assert used < 4096
+            u.reg_write(UC_ARM_REG_SP, 0x196FF0)
+            return used
+
         def post(path, initial, total):
             head = f"POST /api/{path} HTTP/1.1\r\nContent-Length: {total}\r\n\r\n".encode()
             packet = head + initial
             assert len(packet) < 1024
+            if client:
+                used = request(packet, b"200")
+                print(path, "HTTP stack watermark", used)
+                return
             u.mem_write(body, packet.ljust(1024, b"\0"))
             # 32-bit http_request_t receive and reply buffers.
             u.mem_write(req, bytes(260))
@@ -314,6 +348,21 @@ class Board:
         # mainConfig_t.otaCounter is a 16-bit field at offset 18.
         old_count = struct.unpack("<H", u.mem_read(s["g_cfg"] + 18, 2))[0]
         call("init_rest")
+        if client:
+            # Simulate a connected station with a -56 dBm reading.
+            u.mem_write(s["module_state"], bytes([4]))
+            u.mem_write(s["sta_state"], bytes([6]))
+            u.mem_write(s["bss_info"] + 128, bytes([200]))
+            peak = 0
+            for i in range(20):
+                for path, status in [("/", b"302"), ("/index", b"200")]:
+                    get = f"GET {path} HTTP/1.1\r\nHost: 192.168.1.12\r\nConnection: close\r\n\r\n"
+                    peak = max(peak, request(get.encode(), status))
+                free = int.from_bytes(u.mem_read(s["xFreeBytesRemaining"], 4), "little")
+                if i == 0:
+                    warm = free
+                assert warm == free
+            print("20 root/index cycles, steady heap after warm-up, HTTP stack watermark", peak)
         post("ota", image[:cursor], len(image))
         assert int.from_bytes(u.mem_read(s["g_cfg_pendingChanges"], 4), "little") == 1
         post("reboot", b"", 0)
