@@ -49,10 +49,13 @@ typedef struct
 static void rda_timewrapper(TimerHandle_t xTimer)
 {
 
-    rda_timer* ctx = (rda_timer*)pvTimerGetTimerID(xTimer);
-
-    if(ctx && ctx->usecb)
-        ctx->usecb(xTimer, ctx->usearg);
+    taskENTER_CRITICAL();
+    rda_timer *ctx = pvTimerGetTimerID(xTimer);
+    void (*callback)(void *, void *) = ctx ? ctx->usecb : NULL;
+    void *arg = ctx ? ctx->usearg : NULL;
+    taskEXIT_CRITICAL();
+    if (callback)
+        callback(xTimer, arg);
 }
 
 r_u64 rda_get_cur_time_ms(r_void)
@@ -112,15 +115,20 @@ int32_t rda_alarm_delete(void* handle)
 
     rda_timer* ctx = (rda_timer*)handle;
 
-    if(ctx == NULL)
-    {
+    if (!ctx || rda_in_isr())
+        return ERR;
+
+    /* Deletion is queued. Detach the callback context before making
+       the command visible to the timer service task. */
+    taskENTER_CRITICAL();
+    vTimerSetTimerID(ctx->timer, NULL);
+    if (xTimerDelete(ctx->timer, 0) != pdPASS) {
+        vTimerSetTimerID(ctx->timer, ctx);
+        taskEXIT_CRITICAL();
         return ERR;
     }
-
-    xTimerDelete(ctx->timer, portMAX_DELAY);
-
+    taskEXIT_CRITICAL();
     vPortFree(ctx);
-
     return NO_ERR;
 }
 
@@ -129,7 +137,7 @@ int32_t rda_alarm_delete_fw(void **rdaalarm)
 {
 
     int32_t res = rda_alarm_delete((void *)*rdaalarm);
-    *rdaalarm = NULL;
+    if (res == NO_ERR) *rdaalarm = NULL;
     return res;
 }
 
@@ -147,15 +155,10 @@ int32_t rda_alarm_start(void* handle, uint32_t timeout_ms)
     if(ctx == NULL || rda_in_isr())
         return ERR;
 
-    if(xTimerChangePeriod(ctx->timer,
-        rda_wait_ticks(timeout_ms),
-        portMAX_DELAY) != pdPASS)
+    /* A period change already starts an inactive one-shot. */
+    TickType_t ticks = rda_wait_ticks(timeout_ms);
+    if (xTimerChangePeriod(ctx->timer, ticks ? ticks : 1, 0) != pdPASS)
         return ERR;
-
-    if(xTimerStart(ctx->timer,
-        portMAX_DELAY) != pdPASS)
-        return ERR;
-
     return NO_ERR;
 }
 
@@ -170,12 +173,8 @@ int32_t rda_alarm_stop(void* handle)
 
     rda_timer* ctx = (rda_timer*)handle;
 
-    if(ctx == NULL)
-    {
-        return ERR;
-    }
-
-    return (xTimerStop(ctx->timer, portMAX_DELAY) == pdPASS)
+    if (!ctx || rda_in_isr()) return ERR;
+    return (xTimerStop(ctx->timer, 0) == pdPASS)
         ? NO_ERR
         : ERR;
 }
@@ -514,8 +513,15 @@ void rda_disable_interrupt(uint32_t vec)
 #include <stdarg.h>
 extern int stdio_uart_inited;
 extern serial_t stdio_uart;
+static int console_enabled = 1;
+void rda_console_enable(int enabled)
+{
+    console_enabled = enabled;
+}
+
 int __wrap_printf(const char *format, ...)
 {
+    if (!console_enabled) return 0;
     char buffer[192];
     va_list args;
     va_start(args, format);
