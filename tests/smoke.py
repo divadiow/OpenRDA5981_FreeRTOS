@@ -445,6 +445,43 @@ for fd in fds:
 assert run("LWIP_GetActiveSockets") == 0
 print("lwIP TCP/UDP socket metrics, close and reuse OK, capacity", capacity)
 
+# Keep the linked STA state machine and lwIP netif. Simulate radio commands
+# and lease timing, including a stale signal across the 32-bit tick wrap.
+sta = s["lwip_sta_netif"]
+run("netif_set_link_up", sta)
+def station_event(uc, addr, size, name):
+    result = 0
+    if name == "netifapi_netif_common" and reg(2) != s["dhcp_start"] | 1:
+        return
+    if name == "sys_arch_sem_wait":
+        assert reg() == s["lwip_sta_netif_has_addr"]
+        waits.append(reg(1))
+        elapsed, address, timeout = events.pop(0)
+        assert 0 < elapsed <= reg(1)
+        wr(s["xTickCount"], (rd(s["xTickCount"]) + elapsed) & 0xffffffff)
+        wr(sta + 4, address)
+        result = 0xffffffff if timeout else elapsed
+    uc.reg_write(UC_ARM_REG_R0, result)
+    uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
+
+for name in ("rda59xx_del_scan_all_result", "rda59xx_scan_internal", "rda59xx_get_scan_result_special",
+             "rda_queue_send", "rda59xx_set_data_rate", "rda59xx_send_wland_msg", "rda_msleep",
+             "netifapi_netif_common", "sys_arch_sem_wait"):
+    u.hook_add(UC_HOOK_CODE, station_event, name, begin=s[name], end=s[name])
+ip = 0x0201a8c0
+for events, expected, success in [
+    ([(3000, 0, False), (12000, ip, False)], [20000, 17000], True),
+    ([(20000, ip, True)], [20000], True),
+    ([(20000, 0, True)] * 4, [20000] * 4, False),
+]:
+    waits = []
+    wr(sta + 4, 0)
+    wr(s["xTickCount"], 0xfffffc00)
+    result = run("rda59xx_sta_connect_internal", s["station"], 0)
+    assert not stopped and not events and waits == expected, (stopped, waits, trace[-15:])
+    assert (result == 0) == success
+print("STA stale event, late IPv4, timeout boundary and retry exhaustion OK")
+
 # A delayed first wake must not generate several status samples at the same tick.
 start()
 samples = []

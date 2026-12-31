@@ -5,6 +5,9 @@
 #include "lwip/api.h"
 #include "lwip/netifapi.h"
 #include "lwip/sys.h"
+#include "lwip/tcpip.h"
+#include "FreeRTOS.h"
+#include "semphr.h"
 #include "maclib_task.h"
 #include "rda59xx_lwip.h"
 #include "dhcps.h"
@@ -188,8 +191,7 @@ static r_s32 rda59xx_sta_disconnect_internal()
     rda_msg msg;
 
     if(r_sta_info.dhcp) {
-        netifapi_dhcp_release(&lwip_sta_netif);
-        netifapi_dhcp_stop(&lwip_sta_netif);
+        netifapi_dhcp_release_and_stop(&lwip_sta_netif);
     }
     netifapi_netif_set_down(&lwip_sta_netif);
 
@@ -211,9 +213,6 @@ static r_s32 rda59xx_sta_disconnect_internal()
     netifapi_netif_set_addr(&lwip_sta_netif, &ipaddr, &netmask, &gw);
 #endif
 
-    sys_sem_free(&lwip_sta_netif_has_addr);
-    sys_sem_new(&lwip_sta_netif_has_addr, 0);
-
     return res;
 }
 
@@ -225,6 +224,39 @@ r_s32 rda59xx_sta_disconnect()
     rda59xx_send_daemon_msg(&msg, RDA_WAIT_FOREVER);
     wifi_event_cb(EVENT_STA_DISCONNECTTED, NULL);
     return 0;
+}
+
+/* lwIP retries discovery after 2, 4 and 8 seconds. Allow the fourth
+ * discover and keep one deadline even if an old notification arrives. */
+#define STA_ADDR_TIMEOUT_MS 20000U
+
+static bool wait_sta_address(void)
+{
+    u32_t start = sys_now();
+    bool expired = false;
+
+    for (;;) {
+        /* A status event is only a hint. Check again even on timeout. */
+        LOCK_TCPIP_CORE();
+        bool ready = netif_is_link_up(&lwip_sta_netif) &&
+                     rda59xx_get_netif_ip(&lwip_sta_netif) != NULL;
+        if (ready) {
+            r_bss_info.ipaddr = lwip_sta_netif.ip_addr.addr;
+            r_bss_info.mask = lwip_sta_netif.netmask.addr;
+            r_bss_info.gateway = lwip_sta_netif.gw.addr;
+            r_memcpy(&r_bss_info.dns1, dns_getserver(0), sizeof(r_u32));
+            r_memcpy(&r_bss_info.dns2, dns_getserver(1), sizeof(r_u32));
+        }
+        UNLOCK_TCPIP_CORE();
+        if (ready || expired)
+            return ready;
+
+        u32_t elapsed = sys_now() - start;
+        if (elapsed >= STA_ADDR_TIMEOUT_MS)
+            return false;
+        expired = sys_arch_sem_wait(&lwip_sta_netif_has_addr,
+                                    STA_ADDR_TIMEOUT_MS - elapsed) == SYS_ARCH_TIMEOUT;
+    }
 }
 
 static r_s32 rda59xx_sta_connect_internal(rda59xx_sta_info *sta_info, bool rc)
@@ -264,6 +296,10 @@ static r_s32 rda59xx_sta_connect_internal(rda59xx_sta_info *sta_info, bool rc)
     }
     //connect
     while(1){
+        /* Keep both callback handles valid across disconnects. Clear old
+         * events before issuing the new command (lwIP timeout 0 is infinite). */
+        xSemaphoreTake(lwip_sta_netif_linked.sem, 0);
+        xSemaphoreTake(lwip_sta_netif_has_addr.sem, 0);
         msg.type = RDA59XX_WLAND_STA_CONNECT;
         msg.arg1 = (r_u32)(&r_sta_info);
         msg.arg2 = (r_u32)&ap;
@@ -304,16 +340,12 @@ static r_s32 rda59xx_sta_connect_internal(rda59xx_sta_info *sta_info, bool rc)
             netifapi_netif_set_addr(&lwip_sta_netif, &ip, &mask, &gateway);
         }
 
-        if (!rda59xx_get_netif_ip(&lwip_sta_netif)) {
-            res_t = sys_arch_sem_wait(&lwip_sta_netif_has_addr, 10000);
-            if (res_t == SYS_ARCH_TIMEOUT) {
-                WIFISTACK_PRINT("sta has addr SYS_ARCH_TIMEOUT!\r\n");
-                res = ERR_DHCP;
-                goto reconn;
-            }
+        if (!wait_sta_address()) {
+            WIFISTACK_PRINT("STA IPv4 address timeout (%u ms)\r\n", STA_ADDR_TIMEOUT_MS);
+            res = ERR_DHCP;
+            goto reconn;
         }
 
-        //rda59xx_add_dns_addr(&lwip_sta_netif);
 reconn:
         if(res == R_NOERR){
             WIFISTACK_PRINT("Connect successful!\r\n");
@@ -325,11 +357,6 @@ reconn:
             r_bss_info.channel = ap.channel;
             r_bss_info.secure = ap.secure_type;
             r_bss_info.rssi = ap.RSSI;
-            r_bss_info.ipaddr = lwip_sta_netif.ip_addr.addr;
-            r_bss_info.mask = lwip_sta_netif.netmask.addr;
-            r_bss_info.gateway = lwip_sta_netif.gw.addr;
-            r_memcpy(&r_bss_info.dns1, dns_getserver(0), sizeof(r_u32));
-            r_memcpy(&r_bss_info.dns2, dns_getserver(1), sizeof(r_u32));
             WIFISTACK_PRINT("Sta got ip successful!\r\n");
             wifi_event_cb(EVENT_STA_CONNECTTED, NULL);
             wifi_event_cb(EVENT_STA_GOT_IP, NULL);
