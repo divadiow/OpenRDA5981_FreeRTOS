@@ -6,6 +6,7 @@ extern "C" {
 #endif
 
 void rda_ccfg_aontmr(void);
+void rda_ccfg_aontmr_cksrc(int cksrc);
 void rda_ccfg_gp6(unsigned short cfg);
 void rda_ccfg_gp7(unsigned short cfg);
 void rda_ccfg_gp(unsigned char gp, unsigned short cfg);

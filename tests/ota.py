@@ -39,6 +39,7 @@ def check_ota(cpu, symbols, filename, raw):
         elif name == 'http_rest_error':
             errors.append(b)
         elif name == 'CFG_IncrementOTACount':
+            assert uc.mem_read(symbols['otaBusy'], 1)[0]  # still protected from sleep
             status += 1
         elif name.startswith('rda5981_'):
             offset = a - START
@@ -78,6 +79,7 @@ def check_ota(cpu, symbols, filename, raw):
         cpu.reg_write(UC_ARM_REG_R0, req)
         cpu.emu_start(symbols['http_rest_post_flash'] | 1, 0x18004000, count=16000000)
         assert cpu.reg_read(UC_ARM_REG_PC) == 0x18004000
+        assert not cpu.mem_read(symbols['otaBusy'], 1)[0]
         if expected:
             assert errors == [expected] and not status and 0 not in writes
         else:

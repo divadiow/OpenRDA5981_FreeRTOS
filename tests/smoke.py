@@ -727,6 +727,79 @@ for state, cmd, ps_error, expected, active in [
 for i in range(10):
     assert command(b"PowerSave 1") == 0
 assert command(b"PowerSave 1") == 5 and not flag("g_powersave")
+
+# Exercise the timed command through the normal task countdown. A simulated
+# timer advances only for the successful case. Nothing here models RF power.
+for bad in (b"0", b"-1", b"42949673", b"4294967297", b"1x", b"2 3"):
+    assert command(b"DeepSleep " + bad) == 4, bad
+assert command(b"PinDeepSleep 10") == 5 and not rd(s["g_bWantPinDeepSleep"])
+assert not rd(s["g_reset"])
+run("OTA_IncrementProgress", 1)
+assert command(b"DeepSleep 10") == 5
+run("OTA_ResetProgress")
+assert command(b"DeepSleep 30") == 0 and command(b"DeepSleep 10") == 5
+run("RESET_ScheduleModuleReset", 1)
+assert not rd(s["rdaSleepSeconds"])
+run("Main_OnEverySecond", stop=["CFG_Save_IfThereArePendingChanges"])
+assert stopped == "CFG_Save_IfThereArePendingChanges"
+assert run("RDA_ScheduleDeepSleep", 10) == 0  # normal reboot already saving
+run("RESET_ScheduleModuleReset", 0)
+assert command(b"DeepSleep 30") == 0
+assert run("HAL_RDA5981_TryLockOTA") == 1
+for _ in range(2):
+    run("Main_OnEverySecond", stop=["HAL_RebootModule", "HAL_DisconnectFromWifi", "HAL_RDA5981_DeepSleep"])
+    assert not stopped
+assert not rd(s["rdaSleepSeconds"]) and not rd(s["g_reset"])
+u.mem_write(s["otaBusy"], b"\0")
+assert command(b"DeepSleep 30") == 0
+run("Main_OnEverySecond")
+assert rd(s["g_reset"]) == 1
+
+def clock(uc, access, addr, size, value, data):
+    wr(addr, (rd(addr) + data) & 0xffffffff)
+
+def powerdown(uc, access, addr, size, value, data):
+    if (value & 0x18060100) == 0x18060100:
+        armed.append(value)  # clear timestamp and interrupt while enabling the timer
+    if value & (1 << 25):
+        assert armed and uc.reg_read(UC_ARM_REG_PRIMASK) == 1
+        assert not (value & 0x118) and (value & 0x60000) == 0x60000
+        assert rd(0x4000000c) & 0x300 == 0x100
+        assert rd(0x40002008) & 16 and rd(0x40000008) & 8
+        assert rd(0x4000004c) == 0x18001004
+        assert rd(0x40000020) == seconds * 100 and rd(0x40000050) == 327
+        shutdown.append(value)
+        uc.reg_write(UC_ARM_REG_PC, 0x18004001)
+
+def timer_model(moving):
+    u.mem_map(0xe0001000, 4096)  # DWT cycle counter
+    wr(0x40001028, 3 << 16)  # silicon revision 4
+    wr(0x40000004, 0x18)
+    wr(0x4000000c, 0x5200)
+    wr(s["SystemCoreClock"], 160000000)
+    u.hook_add(UC_HOOK_MEM_READ, clock, 160000, begin=0xe0001004, end=0xe0001004)
+    if moving:
+        u.hook_add(UC_HOOK_MEM_READ, clock, 1, begin=0x40000024, end=0x40000024)
+    u.hook_add(UC_HOOK_MEM_WRITE, powerdown, begin=0x40000004, end=0x40000004)
+
+# Finish the scheduled sleep with a stalled clock. It must fall back to reboot.
+armed, shutdown = [], []
+timer_model(False)
+run("Main_OnEverySecond", stop=["HAL_RebootModule", "HAL_DisconnectFromWifi"])
+assert stopped == "HAL_RebootModule" and armed and not shutdown
+assert rd(0x40000020) == 3000 and flag("otaBusy")
+assert trace.index("CFG_Save_IfThereArePendingChanges") < trace.index("HAL_RDA5981_DeepSleep")
+assert "rda_ccfg_ckrst" not in trace and rd(0x4000000c) & 0x200
+
+for seconds in (1, 30, 42949672):
+    start()
+    armed, shutdown = [], []
+    timer_model(True)
+    run("HAL_RDA5981_DeepSleep", seconds)
+    assert not stopped and armed and len(shutdown) == 1
+    assert "rda_ccfg_aontmr_cksrc" in trace and "rda_ccfg_ckrst" in trace
+print("Timed power-down, stationary timer, OTA and reboot interlocks OK")
+
 start()
 table = s["g_char_wid_struct"]
 index = next(i for i in range(size["g_char_wid_struct"] // 12) if rd(table + i * 12) & 0xffff == 11)
