@@ -37,7 +37,7 @@ void entry_main(void)
     //memset((void*)0x00180000, 0, (96*1024));
     rda_soc_init();
     vPortInitialiseBlocks();
-    sys_init();
+    /* tcpip_init calls lwip_init, which owns sys_init. */
     xTaskCreate(
         obk_task,
         "OpenBeken",
