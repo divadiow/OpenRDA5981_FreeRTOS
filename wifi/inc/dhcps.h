@@ -76,8 +76,10 @@ extern "C" {
 
 #define HW_ADDRESS_LENGTH                   (6)
 
+#ifndef portMAX_DELAY
 typedef uint32_t TickType_t;
 #define portMAX_DELAY 0xffffffffUL
+#endif
 
 /* Reference by RFC 2131 */
 struct dhcps_msg {

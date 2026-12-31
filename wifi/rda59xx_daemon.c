@@ -221,9 +221,7 @@ r_s32 rda59xx_sta_disconnect()
     rda_msg msg;
     msg.type = DAEMON_STA_DISCONNECT;
     msg.arg1 = DISCONNECT_ACTIVE;
-    rda59xx_send_daemon_msg(&msg, RDA_WAIT_FOREVER);
-    wifi_event_cb(EVENT_STA_DISCONNECTTED, NULL);
-    return 0;
+    return rda59xx_send_daemon_msg(&msg, RDA_WAIT_FOREVER);
 }
 
 /* lwIP retries discovery after 2, 4 and 8 seconds. Allow the fourth
@@ -259,7 +257,7 @@ static bool wait_sta_address(void)
     }
 }
 
-static r_s32 rda59xx_sta_connect_internal(rda59xx_sta_info *sta_info, bool rc)
+static r_s32 rda59xx_sta_connect_internal(rda59xx_sta_info *sta_info)
 {
     r_s32 res = R_NOERR, res_t = R_NOERR;
     r_u8 reconn = 0, scan_times = 0, scan_res = 0;
@@ -291,7 +289,7 @@ static r_s32 rda59xx_sta_connect_internal(rda59xx_sta_info *sta_info, bool rc)
 
     if(index == R_ERR) {
         WIFISTACK_PRINT("Can't find the special AP\r\n");
-        if (!rc) wifi_event_cb(EVENT_STA_CONNECT_FAIL, NULL);
+        wifi_event_cb(EVENT_STA_DISCONNECTTED, NULL);
         return R_ERR;
     }
     //connect
@@ -307,6 +305,7 @@ static r_s32 rda59xx_sta_connect_internal(rda59xx_sta_info *sta_info, bool rc)
 
         if(res != R_NOERR){
             WIFISTACK_PRINT("Send connect cmd failed!\r\n");
+            wifi_event_cb(EVENT_STA_DISCONNECTTED, NULL);
             return ERR_SEND_MSG;
         }
 
@@ -319,7 +318,7 @@ static r_s32 rda59xx_sta_connect_internal(rda59xx_sta_info *sta_info, bool rc)
             }
 
             if(!netif_is_link_up(&lwip_sta_netif)){
-                WIFISTACK_PRINT("sta linkup ERR_AUTH!\r\n");
+                WIFISTACK_PRINT("STA authentication or association failed\r\n");
                 res = ERR_AUTH;
                 goto reconn;
             }
@@ -366,7 +365,7 @@ reconn:
             if(++reconn > RECONN_TIMES){
                 WIFISTACK_PRINT("reconn times=%d\r\n",reconn);
                 //r_memset(&r_sta_info, 0, sizeof(rda59xx_sta_info));
-                wifi_event_cb(EVENT_STA_CONNECT_FAIL, NULL);
+                wifi_event_cb(res == ERR_AUTH ? EVENT_STA_CONNECT_FAIL : EVENT_STA_DISCONNECTTED, NULL);
                 break;
             }else{
                 rda_msleep(100);
@@ -498,7 +497,6 @@ static r_void rda59xx_daemon(r_void *arg)
 {
     rda_msg msg;
     r_s32 res;
-    r_u32 stop_reconnect = 0, monitor_restore = 0;
 
     while(1){
         r_memset(&msg, 0, sizeof(msg));
@@ -507,11 +505,6 @@ static r_void rda59xx_daemon(r_void *arg)
             continue;
         }
         WIFISTACK_PRINT("daemon_q=%d,daemon_queue_msg_type=%d,module_state=0x%x\r\n",daemon_queue,msg.type,module_state);
-        if((msg.type != DAEMON_SCAN) && (msg.type != DAEMON_STA_RECONNECT) && (module_state & STATE_STA_RC) && \
-            !((msg.type == DAEMON_STA_DISCONNECT) && (msg.arg1 == DISCONNECT_PASSIVE))){
-            WIFISTACK_PRINT("set stop_reconnect!\r\n");
-            stop_reconnect = 1;
-        }
         switch(msg.type)
         {
             case DAEMON_SNIFFER_ENABLE:
@@ -558,63 +551,25 @@ static r_void rda59xx_daemon(r_void *arg)
                     r_memset(&r_ap_info, 0, sizeof(rda59xx_ap_info));
                 }
 */
-                res = rda59xx_sta_connect_internal((rda59xx_sta_info*)msg.arg1, false);
+                res = rda59xx_sta_connect_internal((rda59xx_sta_info*)msg.arg1);
                 if(res == R_NOERR)
                     module_state |= STATE_STA;
                 rda_sem_release((r_void *)msg.arg3);
                 break;
             case DAEMON_STA_DISCONNECT:
-                WIFISTACK_PRINT("DAEMON_STA_DISCONNECT!\r\n");
-                if(!(module_state & STATE_STA)){
-                    WIFISTACK_PRINT("STA has been disconnected!\r\n");
-                    if(msg.arg1 == DISCONNECT_ACTIVE)
-                        rda_sem_release((r_void *)msg.arg3);
-                    break;
+                WIFISTACK_PRINT("DAEMON_STA_DISCONNECT (%s)\r\n",
+                                msg.arg1 == DISCONNECT_ACTIVE ? "active" : "passive");
+                if (module_state & STATE_STA) {
+                    module_state &= ~STATE_STA;
+                    r_memset(&r_bss_info, 0, sizeof(r_bss_info));
+                    /* OpenBeken owns the retry timer. Notify before waiting on
+                     * WLAND so a lost link cannot leave the ping watchdog armed. */
+                    wifi_event_cb(EVENT_STA_DISCONNECTTED, NULL);
+                    rda59xx_sta_disconnect_internal();
+                    r_memset(&r_sta_info, 0, sizeof(r_sta_info));
                 }
-                r_memset(&r_bss_info, 0, sizeof(rda59xx_bss_info));
-                module_state &= ~(STATE_STA);
-                res = rda59xx_sta_disconnect_internal();
-                if(msg.arg1 == DISCONNECT_ACTIVE){
-                    r_memset(&r_sta_info, 0, sizeof(rda59xx_sta_info));
+                if (msg.arg1 == DISCONNECT_ACTIVE)
                     rda_sem_release((r_void *)msg.arg3);
-                }else if(msg.arg1 == DISCONNECT_PASSIVE){
-                    if(module_state & STATE_SNIFFER){
-                        module_state &= ~(STATE_SNIFFER);
-                        rda59xx_sniffer_disable_internal();
-                        monitor_restore = 1;
-                    }
-                    rda59xx_netif_down(0);
-                    msg.type = DAEMON_STA_RECONNECT;
-                    res = rda_queue_send(daemon_queue, (r_u32)&msg, 1000);
-                    module_state |= STATE_STA_RC;
-                }
-                break;
-            case DAEMON_STA_RECONNECT:
-                WIFISTACK_PRINT("DAEMON_STA_RECONNECT!\r\n");
-                if(stop_reconnect == 1){
-                    WIFISTACK_PRINT("STOP RECONNECT!\r\n");
-                    stop_reconnect = 0;
-                    module_state &= ~(STATE_STA_RC);
-                    //r_memset(&r_sta_info, 0, sizeof(rda59xx_sta_info));
-                    break;
-                }
-                res = rda59xx_sta_connect_internal(&r_sta_info, true);
-                if(res != R_NOERR){
-                    rda_msleep(100);
-                    //r_memset(&r_bss_info, 0, sizeof(rda59xx_bss_info));
-                    //res = rda59xx_sta_disconnect_internal();
-                    msg.type = DAEMON_STA_RECONNECT;
-                    res = rda_queue_send(daemon_queue, (r_u32)&msg, 1000);
-                }else{
-                    module_state |= STATE_STA;
-                    module_state &= ~(STATE_STA_RC);
-                    if(monitor_restore == 1){
-                        //rda59xx_sniffer_enable_internal(sniffer_cb);
-                        //rda59xx_sniffer_set_filter(1, 1, filter_backup);
-                        module_state |= STATE_SNIFFER;
-                        monitor_restore = 0;
-                    }
-                }
                 break;
             case DAEMON_AP_ENABLE:
                 WIFISTACK_PRINT("DAEMON_AP_ENABLE!\r\n");

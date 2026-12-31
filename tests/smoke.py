@@ -467,15 +467,55 @@ for fd in fds:
 assert run("LWIP_GetActiveSockets") == 0
 print("lwIP TCP/UDP socket metrics, close and reuse OK, capacity", capacity)
 
+# Run one daemon message with real FreeRTOS queues and the OBK callback.
+# Only the WLAND radio task and the wait between messages are simulated.
+daemon = rd(s["daemon_queue"])
+msg = 0x197000
+def daemon_step(uc, addr, size, name):
+    if name == "rda_queue_recv" and trace.count(name) == 2:
+        uc.reg_write(UC_ARM_REG_PC, 0x18004001)
+    elif name == "rda59xx_send_wland_msg":
+        uc.reg_write(UC_ARM_REG_R0, 0)
+        uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
+
+for name in ("rda_queue_recv", "rda59xx_send_wland_msg"):
+    u.hook_add(UC_HOOK_CODE, daemon_step, name, begin=s[name], end=s[name])
+
+run("HAL_WiFi_SetupStatusCallback", s["Main_OnWiFiStatusChange"] | 1)
+for active, uptime, delay in [(False, 379, 15), (True, 379, 15), (False, 12, 5)]:
+    wr(s["module_state"], 5)
+    wr(s["g_bHasWiFiConnected"], 1)
+    wr(s["g_secondsElapsed"], uptime)
+    wr(s["g_timeSinceLastPingReply"], 293)
+    if active:
+        ack = run("CMD_Disconnect", 0, 0, 0, 0, stop=["rda_sem_wait"])
+        assert stopped == "rda_sem_wait"
+    else:
+        u.mem_write(msg, struct.pack("<4I", 2, 2, 0, 0))  # DISCONNECT_PASSIVE
+        assert run("rda_queue_send", daemon, msg, 0) == 0
+    run("rda59xx_daemon", 0)
+    assert not stopped and trace.count("Main_OnWiFiStatusChange") == 1, trace[-20:]
+    assert rd(s["module_state"]) == 1 and rd(s["g_bHasWiFiConnected"]) == 0
+    assert rd(s["g_timeSinceLastPingReply"]) == 0xffffffff and rd(s["g_connectToWiFi"]) == delay
+    assert run("rda_queue_recv", daemon, msg, 0) != 0  # no SDK retry
+    if active:
+        assert run("rda_sem_wait", ack, 0) == 0
+        run("rda_sem_delete", ack)
+print("Passive link loss and Disconnect command clear Wi-Fi, reset ping and schedule one OBK retry")
+
 # Keep the linked STA state machine and lwIP netif. Simulate radio commands
 # and lease timing, including a stale signal across the 32-bit tick wrap.
 sta = s["lwip_sta_netif"]
 run("netif_set_link_up", sta)
 def station_event(uc, addr, size, name):
     result = 0
-    if name == "netifapi_netif_common" and reg(2) != s["dhcp_start"] | 1:
+    if name == "rda_queue_send" and reg() == daemon:
         return
-    if name == "sys_arch_sem_wait":
+    if name == "netifapi_netif_common" and reg(2) != (s["dhcp_start"] | 1):
+        return
+    if name == "sys_arch_sem_wait" and reg() == s["lwip_sta_netif_linked"]:
+        waits.append(reg(1))  # association finished but the link stayed down
+    elif name == "sys_arch_sem_wait":
         assert reg() == s["lwip_sta_netif_has_addr"]
         waits.append(reg(1))
         elapsed, address, timeout = events.pop(0)
@@ -487,22 +527,34 @@ def station_event(uc, addr, size, name):
     uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
 
 for name in ("rda59xx_del_scan_all_result", "rda59xx_scan_internal", "rda59xx_get_scan_result_special",
-             "rda_queue_send", "rda59xx_set_data_rate", "rda59xx_send_wland_msg", "rda_msleep",
+             "rda_queue_send", "rda59xx_set_data_rate", "rda_msleep",
              "netifapi_netif_common", "sys_arch_sem_wait"):
     u.hook_add(UC_HOOK_CODE, station_event, name, begin=s[name], end=s[name])
 ip = 0x0201a8c0
-for events, expected, success in [
-    ([(3000, 0, False), (12000, ip, False)], [20000, 17000], True),
-    ([(20000, ip, True)], [20000], True),
-    ([(20000, 0, True)] * 4, [20000] * 4, False),
+for events, expected, status in [
+    ([(3000, 0, False), (12000, ip, False)], [20000, 17000], 4),
+    ([(20000, ip, True)], [20000], 4),
+    ([(20000, 0, True)] * 4, [20000] * 4, 2),
+    ([], [6000] * 4, 3),
 ]:
     waits = []
+    success = status == 4
+    if status == 3:
+        run("netif_set_link_down", sta)
     wr(sta + 4, 0)
     wr(s["xTickCount"], 0xfffffc00)
-    result = run("rda59xx_sta_connect_internal", s["station"], 0)
+    wr(s["module_state"], 1)
+    ack = run("rda59xx_sta_connect", s["station"], stop=["rda_sem_wait"])
+    assert stopped == "rda_sem_wait"
+    run("rda59xx_daemon", 0)
     assert not stopped and not events and waits == expected, (stopped, waits, trace[-15:])
-    assert (result == 0) == success
-print("STA stale event, late IPv4, timeout boundary and retry exhaustion OK")
+    assert rd(s["module_state"]) == (5 if success else 1)
+    assert rd(s["g_bHasWiFiConnected"]) == int(success)
+    assert u.mem_read(s["g_newWiFiStatus"], 1)[0] == status
+    assert run("rda_queue_recv", daemon, msg, 0) != 0
+    assert run("rda_sem_wait", ack, 0) == 0
+    run("rda_sem_delete", ack)
+print("STA stale event, late IPv4, timeout boundary, DHCP and association retries OK")
 
 # A delayed first wake must not generate several status samples at the same tick.
 start()
