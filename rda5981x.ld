@@ -3,7 +3,7 @@ MEMORY
 {
     /* If ICache is enable, use virtual flash base address */
     /* Use partition index: 0 */
-    FLASH (rx)      : ORIGIN = 0x18004000, LENGTH = 900K
+    FLASH (rx)      : ORIGIN = 0x18004000, LENGTH = 0x91000 /* OTA staging starts at 0x18095000 */
     /* Use partition index: 1 */
     /* FLASH (rx)      : ORIGIN = 0x1807E000, LENGTH = 500K */
 
@@ -141,6 +141,7 @@ SECTIONS
     /* .stack_dummy section doesn't contains any symbols. It is only
      * used for linker to calculate size of stack sections, and assign
      * values to stack symbols later */
+    ASSERT(LOADADDR(.data) + SIZEOF(.data) <= ORIGIN(FLASH) + LENGTH(FLASH), "image overlaps OTA staging")
     .stack_dummy :
     {
         KEEP(*(.stack))
