@@ -41,7 +41,7 @@ uint64_t rda_get_cutime_ms(void)
 typedef struct
 {
     TimerHandle_t timer;
-    void (*usecb)(void*);
+    void (*usecb)(void*, void*);
     void* usearg;
 } rda_timer;
 
@@ -51,13 +51,23 @@ static void rda_timewrapper(TimerHandle_t xTimer)
     rda_timer* ctx = (rda_timer*)pvTimerGetTimerID(xTimer);
 
     if(ctx && ctx->usecb)
-        ctx->usecb(ctx->usearg);
+        ctx->usecb(xTimer, ctx->usearg);
 }
 
 r_u64 rda_get_cur_time_ms(r_void)
 {
 
-    return (uint32_t)((xTaskGetTickCount() * 1000) / configTICK_RATE_HZ);
+    TickType_t ticks = rda_in_isr() ? xTaskGetTickCountFromISR() : xTaskGetTickCount();
+    return ((uint64_t)ticks * 1000U) / configTICK_RATE_HZ;
+}
+
+/* The RDA API reserves UINT32_MAX for an indefinite wait. */
+static TickType_t rda_wait_ticks(uint32_t ms)
+{
+    if (ms == UINT32_MAX)
+        return portMAX_DELAY;
+    uint64_t ticks = ((uint64_t)ms * configTICK_RATE_HZ + 999U) / 1000U;
+    return ticks >= portMAX_DELAY ? portMAX_DELAY - 1U : (TickType_t)ticks;
 }
 
 void* rda_alarm_create(void* func, uint32_t data)
@@ -71,7 +81,7 @@ void* rda_alarm_create(void* func, uint32_t data)
         return NULL;
     }
 
-    ctx->usecb = (void (*)(void*))func;
+    ctx->usecb = (void (*)(void*, void*))func;
     ctx->usearg = (void*)data;
 
     ctx->timer = xTimerCreate(
@@ -137,7 +147,7 @@ int32_t rda_alarm_start(void* handle, uint32_t timeout_ms)
         return ERR;
 
     if(xTimerChangePeriod(ctx->timer,
-        pdMS_TO_TICKS(timeout_ms),
+        rda_wait_ticks(timeout_ms),
         portMAX_DELAY) != pdPASS)
         return ERR;
 
@@ -194,7 +204,7 @@ int32_t rda_sem_wait(void* sem, uint32_t timeout_ms)
         return ERR;
 
     return (xSemaphoreTake((SemaphoreHandle_t)sem,
-        pdMS_TO_TICKS(timeout_ms)) == pdTRUE)
+        rda_wait_ticks(timeout_ms)) == pdTRUE)
         ? NO_ERR
         : ERR;
 }
@@ -293,7 +303,7 @@ int32_t rda_queue_send(void* handler,
 
     return (xQueueSend(h->queue,
         (void*)msg,
-        pdMS_TO_TICKS(timeout_ms)) == pdPASS)
+        rda_wait_ticks(timeout_ms)) == pdPASS)
         ? NO_ERR
         : ERR;
 }
@@ -326,7 +336,7 @@ int32_t rda_queue_recv(void* handler,
 
     return (xQueueReceive(h->queue,
         (void*)msg,
-        pdMS_TO_TICKS(timeout_ms)) == pdPASS)
+        rda_wait_ticks(timeout_ms)) == pdPASS)
         ? NO_ERR
         : ERR;
 }
@@ -369,7 +379,7 @@ int32_t rda_mutex_wait(void* mutex, uint32_t timeout_ms)
     }
 
     return (xSemaphoreTake((SemaphoreHandle_t)mutex,
-        pdMS_TO_TICKS(timeout_ms)) == pdTRUE)
+        rda_wait_ticks(timeout_ms)) == pdTRUE)
         ? NO_ERR
         : ERR;
 }
@@ -458,83 +468,22 @@ int32_t rda_thread_yeild(void)
 void rda_msleep(uint32_t ms)
 {
 
-    vTaskDelay(pdMS_TO_TICKS(ms));
+    vTaskDelay(rda_wait_ticks(ms));
 }
 
-////#define CONFIG_DISABLE_ALL_INT
-#define CRI_SEC_START_PRI_LEVEL 0xF8
-#define CRI_SEC_END_PRI_LEVEL   0x00
-static r_u32 g_critical_sec_counter = 0U;
-#if defined(CONFIG_DISABLE_ALL_INT)
-static r_u32 g_critical_ctxt_saved = 0U;
-#endif /* CONFIG_DISABLE_ALL_INT */
+/* Share the kernel's nesting depth in task context. As in the original
+ * RDA wrapper the MAC IRQ does not take a task critical section. */
 r_void rda_critical_sec_start(r_void)
 {
-    if(__get_IPSR() == 0U)
-    {
-        if(0U == g_critical_sec_counter)
-        {
-#if defined(CONFIG_DISABLE_ALL_INT)
-            g_critical_ctxt_saved = __disable_irq();
-#else  /* CONFIG_DISABLE_ALL_INT */
-            __set_BASEPRI(CRI_SEC_START_PRI_LEVEL);
-#endif /* CONFIG_DISABLE_ALL_INT */
-        }
-        g_critical_sec_counter++;
-    }
+    if (!rda_in_isr())
+        taskENTER_CRITICAL();
 }
 
 r_void rda_critical_sec_end(r_void)
 {
-    if(__get_IPSR() == 0U)
-    {
-        g_critical_sec_counter--;
-        if(0U == g_critical_sec_counter)
-        {
-#if defined(CONFIG_DISABLE_ALL_INT)
-            __set_PRIMASK(g_critical_ctxt_saved);
-#else  /* CONFIG_DISABLE_ALL_INT */
-            __set_BASEPRI(CRI_SEC_END_PRI_LEVEL);
-#endif /* CONFIG_DISABLE_ALL_INT */
-        }
-    }
+    if (!rda_in_isr())
+        taskEXIT_CRITICAL();
 }
-
-//void rda_critical_sec_start(void)
-//{
-//    taskENTER_CRITICAL();
-//}
-//
-//void rda_critical_sec_end(void)
-//{
-//    taskEXIT_CRITICAL();
-//}
-static uint32_t rda_critical_nesting;
-
-//void rda_critical_sec_start(void)
-//{
-//    if(__get_IPSR() == 0U)
-//    {
-//        if(rda_critical_nesting++ == 0)
-//        {
-//            taskENTER_CRITICAL();
-//        }
-//    }
-//}
-//
-//void rda_critical_sec_end(void)
-//{
-//    if(__get_IPSR() == 0U)
-//    {
-//        if(rda_critical_nesting > 0)
-//        {
-//            if(--rda_critical_nesting == 0)
-//            {
-//                taskEXIT_CRITICAL();
-//            }
-//        }
-//    }
-//}
 
 void * rda_create_interrupt(uint32_t vec, uint32_t pri, void *isr)
 {
