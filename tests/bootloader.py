@@ -372,25 +372,42 @@ class Board:
         if "uxCriticalNesting" in s:
             assert self.events[-1] == (2, OTA)
         self.low, self.high = ENV, 0xFE000
-        call("CFG_Save_IfThereArePendingChanges")
-        assert len(self.events) > count
-        cfg = bytes(u.mem_read(s["g_cfg"], source.cfg_size))
-        assert b"OTA-round-trip" in cfg
-        new_count = struct.unpack_from("<H", cfg, 18)[0]
-        assert new_count == old_count + 1
-        print(source.name, "OTA counter", old_count, "->", new_count)
-        # Advance past the scheduled delay and observe the actual AIRCR write.
+        # Run the scheduled reboot path on ALT. The Wi-Fi daemon isn't
+        # serviced here, so an indefinite disconnect wait would stall reset.
+        if client:
+            call("Main_OnEverySecond")
+            call("Main_OnEverySecond")
+            assert int.from_bytes(u.mem_read(s["g_reset"], 4), "little") == 1
+        else:
+            call("CFG_Save_IfThereArePendingChanges")
         reset = []
+        stages = []
+        if client:
+
+            def record(uc, pc, size, name):
+                stages.append(name)
+                if name == "HAL_DisconnectFromWifi":
+                    uc.emu_stop()
+
+            for name in ("HAL_DisconnectFromWifi", "rda_ccfg_ckrst", "rda_ccfg_perrst"):
+                u.hook_add(UC_HOOK_CODE, record, name, begin=s[name], end=s[name])
 
         def aircr(uc, access, addr, size, value, data):
             reset.append(value)
             uc.emu_stop()
 
         u.hook_add(UC_HOOK_MEM_WRITE, aircr, begin=0xE000ED0C, end=0xE000ED0C)
-        u.emu_start(s["HAL_RebootModule"] | 1, 0xFFFFFFFF, timeout=2000000)
-        # Mbed uses VECTRESET after peripheral reset, FreeRTOS uses SYSRESETREQ.
-        bit = 4 if "uxCriticalNesting" in s else 1
-        assert len(reset) == 1 and reset[0] & 0xFFFF0005 == 0x05FA0000 | bit
+        entry = s["Main_OnEverySecond"] if client else s["HAL_RebootModule"]
+        u.emu_start(entry | 1, 0xFFFFFFFF, timeout=2000000)
+        if client:
+            assert stages == ["rda_ccfg_ckrst", "rda_ccfg_perrst"], stages
+        assert len(reset) == 1 and reset[0] & 0xFFFF0005 == 0x05FA0001, reset
+        assert len(self.events) > count
+        cfg = bytes(u.mem_read(s["g_cfg"], source.cfg_size))
+        assert b"OTA-round-trip" in cfg
+        new_count = struct.unpack_from("<H", cfg, 18)[0]
+        assert new_count == old_count + 1
+        print(source.name, "OTA counter", old_count, "->", new_count)
         flash = self.flash()
         assert cursor == len(image) and flash[OTA : OTA + len(image)] == image
         print(source.name, "staged", cursor, "bytes, reset", hex(reset[0]), count, "flash operations")
