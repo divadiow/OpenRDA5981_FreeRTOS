@@ -318,14 +318,13 @@ reconn:
         if(res == R_NOERR){
             WIFISTACK_PRINT("Connect successful!\r\n");
             rda59xx_set_data_rate(0, 0);
-#ifndef DELETE_HFILOP_CODE
-             r_memcpy(&r_bss_info, &ap, 6+33+1+1+1+1);//bssid, ssid, ssid_len, channel, secure type, RSSI
-             r_bss_info.channel = ap.channel;
-             r_bss_info.secure = ap.secure_type;
-             r_bss_info.rssi = ap.RSSI;
-#else
-            r_memcpy(&r_bss_info, &ap, 6+33+1+1+1);//bssid, ssid, channel, secure type, RSSI
-#endif
+            // Scan results contain a WMM byte before RSSI. The BSS cache does not.
+            r_memcpy(r_bss_info.bssid, ap.BSSID, sizeof(r_bss_info.bssid));
+            r_memcpy(r_bss_info.ssid, ap.SSID, sizeof(r_bss_info.ssid));
+            r_bss_info.ssid_len = ap.SSID_len;
+            r_bss_info.channel = ap.channel;
+            r_bss_info.secure = ap.secure_type;
+            r_bss_info.rssi = ap.RSSI;
             r_bss_info.ipaddr = lwip_sta_netif.ip_addr.addr;
             r_bss_info.mask = lwip_sta_netif.netmask.addr;
             r_bss_info.gateway = lwip_sta_netif.gw.addr;

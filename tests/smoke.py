@@ -402,6 +402,34 @@ assert rd(s["uxCurrentNumberOfTasks"])==7,rd(s["uxCurrentNumberOfTasks"])
 assert rd(s["rda_lwip_tcpip_inited"])==0
 print("STA netif and 7 task contexts allocated, simulated TCP/IP ack and radio init")
 
+# Exercise the linked vendor AP getter with a simulated station and changing
+# signed samples in the Wi-Fi library's bss_info. Verify fallback and STA gating.
+wr(s["module_state"], 4)
+u.mem_write(s["sta_state"], b"\x06")
+u.mem_write(s["r_bss_info"] + 42, bytes([(-71) & 255]))
+for sample, expected in [(-57, -57), (-62, -62), (0, -71), (64, -64)]:
+    u.mem_write(s["bss_info"] + 128, bytes([sample & 255]))
+    assert run("HAL_GetWifiStrength") == expected & 0xffffffff
+u.mem_write(s["sta_state"], b"\0")
+assert run("HAL_GetWifiStrength") == (-71 & 0xffffffff)
+wr(s["module_state"], 1)
+assert run("HAL_GetWifiStrength") == 0
+
+# Before association lwIP must point to the persistent OBK device name.
+device = b"OpenRDA-test\0"
+u.mem_write(0x197000, device)
+wr(s["g_configInitialized"], 1)
+run("CFG_SetDeviceName", 0x197000)
+run("HAL_ConnectToWiFi", 0x197000, 0, 0, stop=["xTaskCreate"])
+assert stopped == "xTaskCreate"
+run("connectTask", 0, stop=["rda59xx_sta_connect"])
+assert stopped == "rda59xx_sta_connect"
+assert "sys_mutex_lock" in trace and "sys_mutex_unlock" in trace
+hostname = rd(s["lwip_sta_netif"] + 52)
+assert hostname == run("CFG_GetDeviceName")
+assert bytes(u.mem_read(hostname, len(device))) == device
+print("Joined AP RSSI, scan fallback and pre-DHCP hostname OK")
+
 if len(sys.argv) > 2:
     from ota import check_ota
     start(trace_code=False)
