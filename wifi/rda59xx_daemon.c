@@ -493,8 +493,29 @@ r_s32 rda59xx_sniffer_disable()
     return 0;
 }
 
+/* WLAND shares a response buffer. Only the daemon sends this command,
+ * never the HTTP, MQTT or timer task that requested the change. */
+r_s32 rda59xx_sta_power_save(r_u8 enable)
+{
+    rda_msg msg = { .type = DAEMON_STA_POWER_SAVE, .arg1 = !!enable };
+    return rda_queue_send(daemon_queue, (r_u32)&msg, 0);
+}
+
+static void apply_sta_power_save(int enabled)
+{
+    /* Same WID and modes as wland_set_sta_sleep(), with its return status
+     * retained so a timeout cannot be reported as a successful change. */
+    extern r_s32 wland_fil_set_cmd_data(r_u16 cmd, r_void *data, r_u16 len, r_u8 mode);
+    r_u8 mode = enabled ? 2 : 0;
+    if (wland_fil_set_cmd_data(0x0b, &mode, sizeof(mode), 0) == R_NOERR)
+        wifi_event_cb(EVENT_STA_POWER_SAVE, &mode);
+    else
+        WIFISTACK_PRINT("STA power save request failed\r\n");
+}
+
 static r_void rda59xx_daemon(r_void *arg)
 {
+    int power_save = -1; /* Preserve the driver default until requested. */
     rda_msg msg;
     r_s32 res;
 
@@ -537,6 +558,11 @@ static r_void rda59xx_daemon(r_void *arg)
                 res = rda59xx_scan_internal((rda59xx_scan_info *)msg.arg1);
                 rda_sem_release((r_void *)msg.arg3);
                 break;
+            case DAEMON_STA_POWER_SAVE:
+                power_save = msg.arg1;
+                if ((module_state & (STATE_STA | STATE_AP)) == STATE_STA)
+                    apply_sta_power_save(power_save);
+                break;
             case DAEMON_STA_CONNECT:
                 WIFISTACK_PRINT("DAEMON_STA_CONNECT!\r\n");
                 if(module_state & STATE_STA){
@@ -555,6 +581,8 @@ static r_void rda59xx_daemon(r_void *arg)
                 if(res == R_NOERR)
                     module_state |= STATE_STA;
                 rda_sem_release((r_void *)msg.arg3);
+                if (res == R_NOERR && power_save >= 0 && !(module_state & STATE_AP))
+                    apply_sta_power_save(power_save);
                 break;
             case DAEMON_STA_DISCONNECT:
                 WIFISTACK_PRINT("DAEMON_STA_DISCONNECT (%s)\r\n",

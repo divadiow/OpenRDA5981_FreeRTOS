@@ -547,9 +547,10 @@ print("lwIP TCP/UDP socket metrics, close and reuse OK, capacity", capacity)
 # Run one daemon message with real FreeRTOS queues and the OBK callback.
 # Only the WLAND radio task and the wait between messages are simulated.
 daemon = rd(s["daemon_queue"])
+messages = 1
 msg = 0x20000000
 def daemon_step(uc, addr, size, name):
-    if name == "rda_queue_recv" and trace.count(name) == 2:
+    if name == "rda_queue_recv" and trace.count(name) > messages:
         uc.reg_write(UC_ARM_REG_PC, 0x18004001)
     elif name == "rda59xx_send_wland_msg":
         uc.reg_write(UC_ARM_REG_R0, 0)
@@ -559,6 +560,20 @@ for name in ("rda_queue_recv", "rda59xx_send_wland_msg"):
     u.hook_add(UC_HOOK_CODE, daemon_step, name, begin=s[name], end=s[name])
 
 run("HAL_WiFi_SetupStatusCallback", s["Main_OnWiFiStatusChange"] | 1)
+
+# Stop at the WLAND transport. The linked MAC setter/getter below check the
+# actual vendor encoding without needing a radio or waiting on its semaphore.
+ps_modes = []
+ps_error = 0
+def power_request(uc, addr, size, data):
+    assert (reg(), reg(2), reg(3)) == (11, 1, 0)
+    ps_modes.append(uc.mem_read(reg(1), 1)[0])
+    uc.reg_write(UC_ARM_REG_R0, ps_error)
+    uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
+
+wid_fn = s["wland_fil_set_cmd_data"]
+u.hook_add(UC_HOOK_CODE, power_request, begin=wid_fn, end=wid_fn)
+
 for active, uptime, delay in [(False, 379, 15), (True, 379, 15), (False, 12, 5)]:
     wr(s["module_state"], 5)
     wr(s["g_bHasWiFiConnected"], 1)
@@ -621,10 +636,15 @@ for events, expected, status in [
     wr(sta + 4, 0)
     wr(s["xTickCount"], 0xfffffc00)
     wr(s["module_state"], 1)
+    # Queue before association. No radio request until IPv4 is ready.
+    assert run("rda59xx_sta_power_save", 1) == 0
+    messages = 2
+    ps_modes.clear()
     ack = run("rda59xx_sta_connect", s["station"], stop=["rda_sem_wait"])
     assert stopped == "rda_sem_wait"
     run("rda59xx_daemon", 0)
     assert not stopped and not events and waits == expected, (stopped, waits, trace[-15:])
+    assert ps_modes == ([2] if success else [])
     assert rd(s["module_state"]) == (5 if success else 1)
     assert rd(s["g_bHasWiFiConnected"]) == int(success)
     assert u.mem_read(s["g_newWiFiStatus"], 1)[0] == status
@@ -677,6 +697,44 @@ for cycle in range(4):
     assert rd(s["xFreeBytesRemaining"]) == warm, (cycle, warm, rd(s["xFreeBytesRemaining"]))
 assert main_used < 3072 and peak < 3072
 print("OBK init free", initial, "main/quick stack touched", main_used, peak, "steady command heap", warm)
+
+def command(line):
+    u.mem_write(0x20000000, line + b"\0")
+    result = run("CMD_ExecuteCommand", 0x20000000, 0)
+    assert not stopped
+    return result
+
+def flag(name):
+    return u.mem_read(s[name], 1)[0]
+
+messages = 1
+run("HAL_WiFi_SetupStatusCallback", s["Main_OnWiFiStatusChange"] | 1)
+u.hook_add(UC_HOOK_CODE, daemon_step, "rda_queue_recv", begin=s["rda_queue_recv"], end=s["rda_queue_recv"])
+u.hook_add(UC_HOOK_CODE, power_request, begin=wid_fn, end=wid_fn)
+assert command(b"PowerSave_WFI 1") == 0
+for state, cmd, ps_error, expected, active in [
+    (33, b"PowerSave", 0, [], 0),  # AP only
+    (5, b"PowerSave", 0, [2], 1),
+    (5, b"PowerSave 0", -1, [0], 1),  # no driver acknowledgement
+    (5, b"PowerSave 0", 0, [0], 0),
+]:
+    wr(s["module_state"], state)
+    ps_modes.clear()
+    assert command(cmd) == 0 and not ps_modes
+    run("rda59xx_daemon", 0)
+    assert not stopped and ps_modes == expected and flag("g_powersave") == active
+    assert flag("g_use_wfi") == 1
+for i in range(10):
+    assert command(b"PowerSave 1") == 0
+assert command(b"PowerSave 1") == 5 and not flag("g_powersave")
+start()
+table = s["g_char_wid_struct"]
+index = next(i for i in range(size["g_char_wid_struct"] // 12) if rd(table + i * 12) & 0xffff == 11)
+for mode in (2, 0):
+    u.mem_write(0x20000200, bytes([mode]))
+    run("set_wid", 0x20000200, 1, index, 0)
+    assert not stopped and run("get_PowerManagementMode") == mode
+print("STA power save, driver response, AP, queue full and independent WFI OK")
 
 # A delayed first wake must not generate several status samples at the same tick.
 start()

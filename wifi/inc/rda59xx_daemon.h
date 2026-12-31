@@ -16,6 +16,7 @@ typedef enum {
     DAEMON_STA_CONNECT = 1,
     DAEMON_STA_DISCONNECT = 2,
     DAEMON_STA_RECONNECT = 3,
+    DAEMON_STA_POWER_SAVE = 4,
     DAEMON_AP_ENABLE = 10,
     DAEMON_AP_DISABLE= 11,
     DAEMON_SNIFFER_ENABLE,
@@ -48,6 +49,7 @@ typedef enum
     EVENT_STA_CONNECT_FAIL,
     EVENT_STA_DISCONNECTTED,
     EVENT_STA_GOT_IP,
+    EVENT_STA_POWER_SAVE,
     EVENT_AP_STARTED                  = 0x10,
     EVENT_AP_START_FAIL,
     EVENT_AP_STOPED,
@@ -68,6 +70,7 @@ extern r_s32 rda59xx_wifi_init();
 extern r_s32 rda59xx_wifi_set_event_cb(wifi_event_cb_t cb);
 extern r_s32 rda59xx_sta_connect(rda59xx_sta_info *sta_info);
 extern r_s32 rda59xx_sta_disconnect();
+extern r_s32 rda59xx_sta_power_save(r_u8 enable);
 extern r_s32 rda59xx_sta_get_ip(r_u32* ip_addr);
 extern r_s32 rda59xx_ap_enable(rda59xx_ap_info *ap_info);
 extern r_s32 rda59xx_ap_disable();
