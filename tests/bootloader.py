@@ -347,6 +347,9 @@ class Board:
         self.events.clear()
         # mainConfig_t.otaCounter is a 16-bit field at offset 18.
         old_count = struct.unpack("<H", u.mem_read(s["g_cfg"] + 18, 2))[0]
+        if client:
+            # The normal Wi-Fi startup initialises lwIP before socket statistics run.
+            call("lwip_init")
         call("init_rest")
         if client:
             # Simulate a connected station with a -56 dBm reading.
