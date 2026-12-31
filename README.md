@@ -19,7 +19,7 @@ The serial test image is `output/freertos-test/OpenRDA5981_ALT_freertos-test.bin
 With Unicorn 2.1.4 installed, run this from the application directory after building.
 
 ```sh
-python3 sdk/OpenRDA5981_FreeRTOS/tests/smoke.py sdk/OpenRDA5981_FreeRTOS
+python3 sdk/OpenRDA5981_FreeRTOS/tests/smoke.py sdk/OpenRDA5981_FreeRTOS output/freertos-test/OpenRDA5981_ALT_freertos-test_ota.img
 ```
 
-The tests run compiled ARM code with simulated peripherals. Boot on hardware, Wi-Fi association and the ROM flash routines still need board testing. OTA is disabled. Use the existing `OpenRDA5981` target for the Mbed build.
+The tests run compiled ARM code with simulated peripherals. Boot on hardware, Wi-Fi association and the ROM flash routines still need board testing. The separate `_ota.img` uses the Mbed bootloader layout. Upload staging is tested in simulation. Bootloader installation and recovery still need a hardware test. Use the existing `OpenRDA5981` target for the Mbed build.

@@ -78,7 +78,7 @@ def hook(u, a, n, d):
             u.reg_write(UC_ARM_REG_PC, u.reg_read(UC_ARM_REG_LR))
 
 
-def start():
+def start(trace_code=True):
     global u, trace, stops, names
     u = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
     u.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_M4)
@@ -96,7 +96,8 @@ def start():
         bytes(u.mem_read(s["__etext"], s["__data_end__"] - s["__data_start__"])),
     )
     names = {v: k for k, v in s.items() if v >= 0x18004000}
-    u.hook_add(UC_HOOK_CODE, hook)
+    if trace_code:
+        u.hook_add(UC_HOOK_CODE, hook)
     stops = set()
     wr(s["uxCriticalNesting"], 0)
     wr(0xE000ED08, 0x100000)
@@ -400,3 +401,8 @@ assert "maclib_init" in trace and "netif_add" in trace and "sys_thread_new" in t
 assert rd(s["uxCurrentNumberOfTasks"])==7,rd(s["uxCurrentNumberOfTasks"])
 assert rd(s["rda_lwip_tcpip_inited"])==0
 print("STA netif and 7 task contexts allocated, simulated TCP/IP ack and radio init")
+
+if len(sys.argv) > 2:
+    from ota import check_ota
+    start(trace_code=False)
+    check_ota(u, s, sys.argv[2], raw)
