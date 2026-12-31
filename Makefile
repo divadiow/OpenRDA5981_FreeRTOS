@@ -144,7 +144,14 @@ $(BUILD_DIR)/%.o: %.S
 	@mkdir -p $(@D)
 	@$(CC) $(CFLAGS) -c $< -o $@
 
-$(OBJ): Makefile $(OBK_DIR)/platforms/RDA5981_ALT/OpenBeken.mk $(OBK_DIR)/platforms/obk_main.mk
+.PHONY: FORCE
+$(BUILD_DIR)/flags: FORCE
+	@mkdir -p $(@D)
+	@printf '%s\n' "$(CC) $(CFLAGS)" > $@.tmp
+	@cmp -s $@.tmp $@ || mv -f $@.tmp $@
+	@rm -f $@.tmp
+
+$(OBJ): $(BUILD_DIR)/flags Makefile $(OBK_DIR)/platforms/RDA5981_ALT/OpenBeken.mk $(OBK_DIR)/platforms/obk_main.mk
 $(TARGET): $(OBJ) rda5981x.ld wifi/lib/TOOLCHAIN_GCC_ARM/libwifi_sta_ap.a
 	@mkdir -p $(@D)
 	@$(CC) $(OBJ) $(LDFLAGS) -o $@
