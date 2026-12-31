@@ -1,13 +1,15 @@
 # OpenRDA5981_FreeRTOS
 
-Experimental RDA5981 SDK for the OpenBeken `OpenRDA5981_ALT` target, based on KS’s FreeRTOS port. It uses FreeRTOS 10.4.3, lwIP 2.2.1 and the AliOS RDA Wi-Fi library.
+Experimental RDA5981 SDK for the OpenBeken `OpenRDA5981_ALT` target, based on KS’s FreeRTOS port. It uses [FreeRTOS Kernel V11.3.4](https://github.com/FreeRTOS/FreeRTOS-Kernel/tree/42f31723b1badb1cf23dbf05934d3d0d8ad65435), lwIP 2.2.1 and the AliOS RDA Wi-Fi library.
+
+`freertos/` contains the upstream kernel sources, headers and GCC Cortex-M4F port. The RDA configuration and two-bank allocator live in `include/FreeRTOSConfig.h` and `middleware/heap_5.c`.
 
 ## Build
 
 Use Linux or WSL with GNU Make, Git, Python 3 and the GNU Arm Embedded 9-2020-q2-update toolchain on your PATH. The application pins this SDK as a submodule.
 
 ```sh
-git clone --branch rda5981-freertos --single-branch https://github.com/divadiow/OpenBK7231T_App.git
+git clone --branch rda5981-freertos-11.3.4 --single-branch https://github.com/divadiow/OpenBK7231T_App.git
 cd OpenBK7231T_App
 make OpenRDA5981_ALT APP_VERSION=freertos-test
 ```

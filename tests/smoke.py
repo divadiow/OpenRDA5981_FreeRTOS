@@ -440,7 +440,7 @@ u.mem_write(0x100000,b'\xa5'*0x1e000)
 run("Reset_Handler",stop=["prvPortStartFirstTask"])
 assert stopped=="prvPortStartFirstTask", trace[-20:]
 assert rd(0xe000ed08)==0x100000 and bytes(u.mem_read(0x100000,124))==raw[:124]
-assert rd(s['xIdleTaskHandle']) and rd(s['xTimerTaskHandle'])
+assert rd(s['xIdleTaskHandles']) and rd(s['xTimerTaskHandle'])
 assert rd(0xe000e014) == rd(s["SystemCoreClock"])//1000-1
 assert rd(s["uxCriticalNesting"])==0
 tcb=rd(s['pxCurrentTCB'])

@@ -25,15 +25,15 @@ SRC_C = \
   driver/serial_api.c \
   driver/spi_api.c \
   feature/sysdata/rda5981_sys_data.c \
-  freertos_v10.4.3/croutine.c \
-  freertos_v10.4.3/event_groups.c \
-  freertos_v10.4.3/list.c \
-  freertos_v10.4.3/portable/GCC/ARM_CM4F/port.c \
-  freertos_v10.4.3/portable/MemMang/heap_5.c \
-  freertos_v10.4.3/queue.c \
-  freertos_v10.4.3/stream_buffer.c \
-  freertos_v10.4.3/tasks.c \
-  freertos_v10.4.3/timers.c \
+  freertos/croutine.c \
+  freertos/event_groups.c \
+  freertos/list.c \
+  freertos/portable/GCC/ARM_CM4F/port.c \
+  middleware/heap_5.c \
+  freertos/queue.c \
+  freertos/stream_buffer.c \
+  freertos/tasks.c \
+  freertos/timers.c \
   hal/rda_ccfg_api.c \
   hal/rda_trng_api.c \
   hal/system_rda5981x.c \
@@ -107,8 +107,8 @@ CFLAGS = -Os -mcpu=cortex-m4 -mthumb -mthumb-interwork \
   -DDEVICE_SPI=1 -DDEVICE_STDIO_MESSAGES=1 -DDEVICE_PORTIN \
   -DDEVICE_PORTOUT -DDELETE_HFILOP_CODE \
   -I./cmsis -I./driver -I./feature/sysdata -I./include -I./middleware \
-  -I./startup -I./wifi/inc -I./freertos_v10.4.3/include \
-  -I./freertos_v10.4.3/portable/GCC/ARM_CM4F \
+  -I./startup -I./wifi/inc -I./freertos/include \
+  -I./freertos/portable/GCC/ARM_CM4F \
   -I./lwip/contrib/ports/freertos/include \
   -I./lwip/src/include
 
