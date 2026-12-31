@@ -1,0 +1,402 @@
+"""Run selected Thumb functions in the OpenRDA5981_ALT firmware. No radio or boot ROM."""
+
+import sys, subprocess, struct, pathlib
+from unicorn import *
+from unicorn.arm_const import *
+
+path = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".") / "bin/app"
+raw = path.with_suffix(".bin").read_bytes()
+syms = subprocess.check_output(
+    ["arm-none-eabi-nm", "-n", "-S", str(path.with_suffix(".elf"))], text=True
+)
+s = {}
+size = {}
+for line in syms.splitlines():
+    f = line.split()
+    if len(f) >= 3 and f[0][0] in "0123456789abcdef":
+        s.setdefault(f[-1], int(f[0], 16))
+        if len(f) == 4:
+            size[f[-1]] = int(f[1], 16)
+
+
+def rd(a):
+    return struct.unpack("<I", u.mem_read(a, 4))[0]
+
+
+def wr(a, n):
+    u.mem_write(a, struct.pack("<I", n))
+
+
+def reg(r=0):
+    return u.reg_read(UC_ARM_REG_R0 + r)
+
+
+startup_test=False
+def hook(u, a, n, d):
+    global stopped
+    if a in names:
+        name = names[a]
+        trace.append(name)
+        if name in stops or name == "vAssertCalled":
+            stopped = name
+            u.emu_stop()
+        elif startup_test and name in ("maclib_init","sys_arch_sem_wait"):
+            # Assume radio ready and a completed tcpip thread startup. Do
+            # exercise the real lwIP, netif and FreeRTOS creation paths.
+            if name=="sys_arch_sem_wait":
+                assert reg()==s["rda_lwip_tcpip_inited"]
+                u.mem_write(s["rda_lwip_tcpip_init_flag"], b"\x01")
+            u.reg_write(UC_ARM_REG_R0, 0)
+            u.reg_write(UC_ARM_REG_PC, u.reg_read(UC_ARM_REG_LR))
+        elif name in ("rda5981_read_flash", "rda5981_write_flash", "rda5981_erase_flash"):
+            addr, ptr, length = reg(), reg(1), reg(2)
+            assert 0xf4000 <= addr < 0xfe000
+            if name == "rda5981_read_flash":
+                assert addr + length <= 0xfe000
+                u.mem_write(ptr, bytes(flash[addr:addr+length]))
+            elif name == "rda5981_write_flash":
+                assert length == 256 and addr % 256 == 0 and ptr % 4 == 0
+                for i, b in enumerate(u.mem_read(ptr, length)):
+                    if fail_write: continue
+                    flash[addr+i] &= b
+            else:
+                assert addr % 4096 == 0 and ptr == 4096
+                flash[addr:addr+4096] = bytes([255])*4096
+            u.reg_write(UC_ARM_REG_R0, 0)
+            u.reg_write(UC_ARM_REG_PC, u.reg_read(UC_ARM_REG_LR))
+        elif name == "rda5981_flash_read_mac_addr":
+            u.mem_write(reg(), bytes.fromhex("001122334455"))
+            u.reg_write(UC_ARM_REG_R0, 0)
+            u.reg_write(UC_ARM_REG_PC, u.reg_read(UC_ARM_REG_LR))
+        elif name in (
+            "rda_ccfg_boot",
+            "__wrap_printf",
+            "SystemCoreClockUpdate",
+            "__wrap_puts",
+            "puts",
+        ):
+            u.reg_write(UC_ARM_REG_PC, u.reg_read(UC_ARM_REG_LR))
+
+
+def start():
+    global u, trace, stops, names
+    u = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
+    u.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_M4)
+    for addr, sz in [
+        (0x18004000, 0x100000),
+        (0x100000, 0x20000),
+        (0x180000, 0x18000),
+        (0x40000000, 0x130000),
+        (0xE000E000, 0x2000),
+    ]:
+        u.mem_map(addr, sz)
+    u.mem_write(0x18004000, raw)
+    u.mem_write(
+        s["__data_start__"],
+        bytes(u.mem_read(s["__etext"], s["__data_end__"] - s["__data_start__"])),
+    )
+    names = {v: k for k, v in s.items() if v >= 0x18004000}
+    u.hook_add(UC_HOOK_CODE, hook)
+    stops = set()
+    wr(s["uxCriticalNesting"], 0)
+    wr(0xE000ED08, 0x100000)
+    u.mem_write(s["ucMaxSysCallPriority"], b"\x80")
+
+
+def run(fn, *args, stop=(), irq=0):
+    global stopped, trace, stops
+    trace = []
+    stopped = None
+    stops = set(stop)
+    u.reg_write(UC_ARM_REG_SP, 0x11FFF0)
+    u.reg_write(UC_ARM_REG_LR, 0x18004001)
+    u.reg_write(UC_ARM_REG_IPSR, irq)
+    wr(0xE000ED04, irq)
+    for i, v in enumerate(args):
+        u.reg_write(UC_ARM_REG_R0 + i, v)
+    try:
+        u.emu_start(s[fn] | 1, 0x18004000, count=1500000)
+    except Exception:
+        print(trace, hex(u.reg_read(UC_ARM_REG_PC)))
+        raise
+    if stopped == "vAssertCalled":
+        print("ASSERT", bytes(u.mem_read(reg(), 85)).split(b"\0")[0], reg(1))
+    assert stopped or u.reg_read(UC_ARM_REG_PC) == 0x18004000
+    return reg()
+
+
+
+start()
+base = s["__IramLeft"]
+end = s["__StackLimit"]
+assert end == 0x11f000 and s["__StackTop"] == 0x120000
+assert s["__HeapBase"] == 0x180000 and s["__HeapLimit"] == 0x196000
+run("vPortInitialiseBlocks")
+available=rd(s["xFreeBytesRemaining"])
+print("heap regions", hex(base), hex(end), "total free", available)
+assert available == end-base + 0x16000 - 16
+p=run("pvPortMalloc",60000)
+assert p >= 0x180000 and p+60000 <= 0x196000
+run("vPortFree", p)
+assert rd(s["xFreeBytesRemaining"]) == available
+start()
+run("entry_main", stop=["vTaskStartScheduler"])
+assert stopped == "vTaskStartScheduler"
+first = rd(s["sys_arch_protect_mutex"])
+run("lwip_init", stop=["mem_init"])
+second = rd(s["sys_arch_protect_mutex"])
+print("lwIP protection mutex before/after lwip_init", hex(first), hex(second))
+assert first == 0 and second != 0 and first != second
+start()
+run("vPortInitialiseBlocks")
+for t in (4294967, 4294968):
+    wr(s["xTickCount"], t)
+    value = run("rda_get_cur_time_ms")
+    print("tick", t, "ms", value)
+    assert value == t
+for ms in [0, 1, 2000, 0xFFFFFFFF]:
+    run("rda_queue_recv", 0x180800, 0x180800, ms, stop=["xQueueReceive"])
+    print("wait request", ms, "ticks", reg(2))
+    assert stopped == "xQueueReceive" and reg(2) == ms
+
+
+def mac_setup():
+    # Fake NMAC identification. Run library callback registration up to PHY reset.
+    wr(0x40020038, 0x4E4D4143)
+    run("maclib_init", stop=["reset_phy_machw"])
+    assert stopped == "reset_phy_machw" and rd(s["g_mac_int_vector"]) == 8
+    assert rd(s["g_mbed_funcs"] + 56) == s["mltask_wakeup_cb"] + 1
+    run("create_mac_interrupts")
+    assert rd(0x100000 + 24 * 4) == s["mac_isr"] + 1
+    assert u.mem_read(0xE000E408, 1)[0] == 248
+
+
+mac_setup()
+for cb, arg in [("wland_deauth_timer", 0x180800), ("mgmt_timeout_alarm_fn", 128)]:
+    if cb == "mgmt_timeout_alarm_fn":
+        run("create_mac1_alarms")
+        ctx = rd(s["g_mgmt_alarm_handle_ap"])
+    else:
+        ctx = run("rda_alarm_create", s[cb] | 1, arg)
+    assert ctx and rd(ctx)
+    run("rda_timewrapper", rd(ctx), 0xDEADBEEF, stop=[cb])
+    print(
+        stopped,
+        "timer",
+        hex(rd(ctx)),
+        "arg",
+        hex(arg),
+        "R0,R1",
+        hex(reg()),
+        hex(reg(1)),
+    )
+    assert stopped == cb
+    assert reg() == rd(ctx) and reg(1) == arg
+for sleep in (0, 1):
+    start()
+    run("vPortInitialiseBlocks")
+    mac_setup()
+    run("sys_sem_new", s["g_maclib_sem_sleep"], 0)
+    sem = rd(s["g_maclib_sem_sleep"])
+    if sleep:
+        run("mltask_sleep_cb", stop=["sys_arch_sem_wait"])
+        assert stopped == "sys_arch_sem_wait"
+    assert rd(s["g_maclib_sleep_flag"]) == sleep
+    wr(0x40020580, 4)
+    wr(0x40020584, 0)
+    run("mac_isr", 8, irq=24)
+    print("IRQ 8, sleeping", sleep, trace, "sem count", rd(sem + 56))
+    assert stopped is None and rd(sem + 56) == sleep and "acknowledge_interrupt" in trace
+    if sleep:
+        assert "xQueueGiveFromISR" in trace
+# Exercise the direct lwIP posts the RDA archive uses. Empty waiter list.
+start()
+run("vPortInitialiseBlocks")
+mac_setup()
+mb = s["maclib_mbox"]
+run("sys_mbox_new", mb, 1)
+for irq in [0, 24]:
+    run("sys_mbox_trypost", mb, 0x180800, irq=irq)
+    print("mbox post exception", irq, "result", reg() & 255, trace)
+    assert (
+        stopped is None
+        and ("xQueueGenericSendFromISR" if irq else "xQueueGenericSend") in trace
+    )
+    assert (reg() & 255) == (255 if irq else 0)
+    run("xQueueReceive", rd(mb), 0x180804, 0)
+    assert rd(0x180804) == 0x180800
+    if not irq:
+        run("sys_mbox_trypost", mb, 0x180800)
+run("sys_mbox_trypost", mb, 0x180800, irq=24)
+assert stopped is None and reg() & 255 == 0 and "xQueueGenericSendFromISR" in trace
+print("IRQ post to empty mailbox succeeded")
+run("sys_sem_new", s["g_maclib_sem_sleep"], 0)
+run("sys_sem_signal", s["g_maclib_sem_sleep"])
+assert "xQueueGenericSend" in trace and rd(rd(s["g_maclib_sem_sleep"]) + 56) == 1
+print("task semaphore signal succeeded")
+for outer, inner in [("vPort", "rda"), ("rda", "vPort")]:
+    start()
+    critical = {
+        "vPort": ["vPortEnterCritical", "vPortExitCritical"],
+        "rda": ["rda_critical_sec_start", "rda_critical_sec_end"],
+    }
+    masks = []
+    for fn in [
+        critical[outer][0],
+        critical[inner][0],
+        critical[inner][1],
+        critical[outer][1],
+    ]:
+        run(fn)
+        masks.append(hex(u.reg_read(UC_ARM_REG_BASEPRI)))
+    print("nested", outer, inner, "BASEPRI", masks)
+    assert masks == ["0x80", "0x80", "0x80", "0x0"]
+# Actual FreeRTOS lists in this 32-bit build. Queue_t.xTasksWaitingToReceive
+# is at offset 36. Select a low priority task with a higher one waiting.
+for mode in ("mailbox", "semaphore"):
+    start()
+    run("vPortInitialiseBlocks")
+    mac_setup()
+    if mode == "mailbox":
+        slot = s["maclib_mbox"]
+        run("sys_mbox_new", slot, 1)
+    else:
+        slot = s["g_maclib_sem_sleep"]
+        run("sys_sem_new", slot, 0)
+        run("mltask_sleep_cb", stop=["sys_arch_sem_wait"])
+        wr(0x40020580, 4)
+        wr(0x40020584, 0)
+    high = 0x180300
+    low = 0x180304
+    for priority, addr in [(3, low), (16, high)]:
+        wr(0x11FFF0, priority)
+        wr(0x11FFF4, addr)
+        assert run("xTaskCreate", s["obk_task"] | 1, 0, 256, 0) == 1
+    assert rd(s["pxCurrentTCB"]) == rd(high)
+    eventlist = rd(slot) + 36
+    u.reg_write(UC_ARM_REG_PRIMASK, 1)
+    run("vTaskPlaceOnEventList", eventlist, 0xFFFFFFFF)
+    run("vTaskSwitchContext")
+    u.reg_write(UC_ARM_REG_PRIMASK, 0)
+    assert rd(s["pxCurrentTCB"]) == rd(low) and rd(eventlist) == 1
+    if mode == "mailbox":
+        result = run("sys_mbox_trypost", slot, 0x180800, irq=24)
+        assert result == 0
+    else:
+        run("mac_isr", 8, irq=24)
+    pend = bool(rd(0xE000ED04) & (1 << 28))
+    print(
+        mode,
+        "IRQ with waiting task, PendSV requested",
+        pend,
+        "still waiting",
+        rd(eventlist),
+    )
+    assert pend
+    assert stopped is None and rd(eventlist) == 0
+    run("vTaskSwitchContext")
+    assert rd(s["pxCurrentTCB"]) == rd(high)
+
+start()
+vectors=struct.unpack_from("<16I",raw)
+for i,sym in [(0,"__StackTop"),(1,"Reset_Handler"),(11,"SVC_Handler"),(14,"PendSV_Handler"),(15,"SysTick_Handler")]:
+    assert vectors[i]==s[sym]+(i!=0), (i, hex(vectors[i]),sym)
+u.mem_write(0x100080,b'\xa5'*(0x1e000))
+run("Reset_Handler", stop=["vTaskStartScheduler"])
+assert stopped == "vTaskStartScheduler" and rd(s["pxCurrentTCB"])
+for mode,expected in [(0,"001122334455"),(1,"041122334455")]:
+    run("rda59xx_get_macaddr",0x197000,mode)
+    assert bytes(u.mem_read(0x197000,6)).hex()==expected
+run("WiFI_GetMacAddress",0x197000)
+assert bytes(u.mem_read(0x197000,6)).hex()=="001122334455"
+print("reset, vector table, factory MAC, AP MAC OK")
+start()
+run("vPortInitialiseBlocks")
+fail_write=False
+flash=bytearray([255])*0x100000
+addr=0xf40fc
+ptr=0x197020
+data=bytes(i%251 for i in range(530))
+u.mem_write(ptr,data)
+assert run("HAL_FlashWrite",ptr,len(data),addr)==0
+assert flash[addr-1:addr+531]==b'\xff'+data+b'\xff'
+fail_write=True
+assert run("HAL_FlashWrite",ptr,len(data),addr+1024)==0xffffffff
+fail_write=False
+assert run("HAL_FlashRead",ptr,len(data),addr)==0 and bytes(u.mem_read(ptr,530))==data
+for location,length in [(0xf3fff,1),(0xfdfff,2),(0xfe000,1),(0xffffffff,7),(0xf4000,0xffffffff)]:
+    assert run("HAL_FlashWrite",ptr,length,location)==0xffffffff
+for location in (0xf3000,0xf4001,0xfe000,0xff000,0x1f4000):
+    assert run("HAL_FlashEraseSector",location)==0xffffffff
+assert run("HAL_FlashEraseSector",0xf4000)==0
+assert all(i==255 for i in flash)
+print("NOR page split, readback, failed programming, erase and range checks OK")
+for repeat in range(2):
+    start()
+    run("vPortInitialiseBlocks")
+    wr(0x11FFF0, 15)
+    wr(0x11FFF4, 0)
+    assert run("xTaskCreate",s["obk_task"]|1,0,2048,0) == 1
+    if not repeat:
+        u.mem_write(ptr,data)
+        assert run("HAL_Configuration_SaveConfigMemory",ptr,len(data)) == 1, (trace[-10:],stopped)
+    assert run("HAL_Configuration_ReadConfigMemory",ptr,len(data)) == len(data), (trace[-10:],stopped)
+    assert bytes(u.mem_read(ptr,len(data)))==data
+print("EasyFlash save, read, power-cycle and reload OK")
+start()
+run("vPortInitialiseBlocks")
+assert run("_sbrk",8192)==0x196000
+assert run("_sbrk",1)==0xffffffff
+assert run("_sbrk",(-8193)&0xffffffff)==0xffffffff
+assert run("__wrap_calloc",0x40000000,4)==0
+import random
+rng=random.Random(5981)
+slots={}
+for i in range(1000):
+    k=rng.randrange(24)
+    old,v=slots.get(k,(0,b''))
+    length=rng.choice([0,0,1,3,256,1024,8192,16000,55000,rng.randrange(1,3000)])
+    if old and not length:
+        run("vPortFree",old)
+        del slots[k]
+        continue
+    ptr=run("__wrap_realloc",old,length)
+    assert not stopped, i
+    if not ptr:
+        if old: assert bytes(u.mem_read(old,len(v)))==v
+        continue
+    assert (base <= ptr < ptr+length <= end or 0x180000 <= ptr < ptr+length <= 0x196000), (i,hex(ptr),length)
+    count=min(len(v),length)
+    if count: assert bytes(u.mem_read(ptr,count))==v[:count],(i,k,length,len(v))
+    new=bytes([i%251])*length
+    u.mem_write(ptr,new)
+    slots[k]=(ptr,new)
+for ptr,v in slots.values():
+    assert bytes(u.mem_read(ptr,len(v)))==v
+    run("vPortFree", ptr)
+assert rd(s["xFreeBytesRemaining"])==available,(rd(s["xFreeBytesRemaining"]), available)
+print("1000 allocator operations OK, all space recovered")
+def nvic_read(uc, access, address, size, value, data):
+    uc.mem_write(address,bytes([uc.mem_read(address,1)[0] & 0xf8]))
+start()
+u.hook_add(UC_HOOK_MEM_READ,nvic_read,begin=0xe000e400,end=0xe000e400)
+wr(0xe000ed08,0)
+u.mem_write(0x100000,b'\xa5'*0x1e000)
+run("Reset_Handler",stop=["prvPortStartFirstTask"])
+assert stopped=="prvPortStartFirstTask", trace[-20:]
+assert rd(0xe000ed08)==0x100000 and bytes(u.mem_read(0x100000,124))==raw[:124]
+assert rd(s['xIdleTaskHandle']) and rd(s['xTimerTaskHandle'])
+assert rd(0xe000e014) == rd(s["SystemCoreClock"])//1000-1
+assert rd(s["uxCriticalNesting"])==0
+tcb=rd(s['pxCurrentTCB'])
+assert rd(rd(tcb)+15*4) & ~1 == s['obk_task']
+print("Reset to first task launch, RAM vector remap, SysTick reload and task stack OK")
+startup_test=True
+u.reg_write(UC_ARM_REG_BASEPRI,0)
+u.reg_write(UC_ARM_REG_PRIMASK,0)
+run("obk_task",0,stop=["rda_msleep","vTaskDelay"])
+assert stopped in ("rda_msleep","vTaskDelay"),trace[-12:]
+assert "maclib_init" in trace and "netif_add" in trace and "sys_thread_new" in trace
+assert rd(s["uxCurrentNumberOfTasks"])==7,rd(s["uxCurrentNumberOfTasks"])
+assert rd(s["rda_lwip_tcpip_inited"])==0
+print("STA netif and 7 task contexts allocated, simulated TCP/IP ack and radio init")
