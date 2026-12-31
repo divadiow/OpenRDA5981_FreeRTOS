@@ -24,6 +24,8 @@ void obk_task(void *arg)
     TickType_t last = xTaskGetTickCount();
     for (;;) {
         vTaskDelayUntil(&last, pdMS_TO_TICKS(1000));
+        /* Skip missed periods after a late wake. OBK uses uptime for elapsed time. */
+        last = xTaskGetTickCount();
         Main_OnEverySecond();
     }
 }

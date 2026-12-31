@@ -445,6 +445,25 @@ for fd in fds:
 assert run("LWIP_GetActiveSockets") == 0
 print("lwIP TCP/UDP socket metrics, close and reuse OK, capacity", capacity)
 
+# A delayed first wake must not generate several status samples at the same tick.
+start()
+samples = []
+def delayed_wake(uc, addr, size, name):
+    if name == "xTaskDelayUntil":
+        deadline = rd(reg()) + reg(1)
+        wr(reg(), deadline)
+        wr(s["xTickCount"], max(3500, deadline))
+    if name == "Main_OnEverySecond":
+        samples.append(rd(s["xTickCount"]))
+    uc.reg_write(UC_ARM_REG_R0, 0)
+    uc.reg_write(UC_ARM_REG_PC, 0x18004001 if len(samples) == 3 else uc.reg_read(UC_ARM_REG_LR))
+
+for name in ("rda59xx_wifi_init", "Main_Init", "xTaskDelayUntil", "Main_OnEverySecond"):
+    u.hook_add(UC_HOOK_CODE, delayed_wake, name, begin=s[name], end=s[name])
+run("obk_task", 0)
+assert samples == [3500, 4500, 5500], samples
+print("No catch-up burst after a late main task wake", samples)
+
 if len(sys.argv) > 2:
     from ota import check_ota
     start(trace_code=False)
