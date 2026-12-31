@@ -542,42 +542,29 @@ void vPortGetHeapStats( HeapStats_t * pxHeapStats )
     {
         pxBlock = xStart.pxNextFreeBlock;
 
-        /* pxBlock will be NULL if the heap has not been initialised.  The heap
-         * is initialised automatically when the first allocation is made. */
-        if( pxBlock != NULL )
+        /* The first entry can already be pxEnd when both banks are full.
+         * Region links have zero size and are not usable free blocks. */
+        while( ( pxBlock != NULL ) && ( pxBlock != pxEnd ) )
         {
-            do
+            if( pxBlock->xBlockSize != 0 )
             {
-                /* Increment the number of blocks and record the largest block seen
-                 * so far. */
                 xBlocks++;
-
                 if( pxBlock->xBlockSize > xMaxSize )
                 {
                     xMaxSize = pxBlock->xBlockSize;
                 }
-
-                /* Heap five will have a zero sized block at the end of each
-                 * each region - the block is only used to link to the next
-                 * heap region so it not a real block. */
-                if( pxBlock->xBlockSize != 0 )
+                if( pxBlock->xBlockSize < xMinSize )
                 {
-                    if( pxBlock->xBlockSize < xMinSize )
-                    {
-                        xMinSize = pxBlock->xBlockSize;
-                    }
+                    xMinSize = pxBlock->xBlockSize;
                 }
-
-                /* Move to the next block in the chain until the last block is
-                 * reached. */
-                pxBlock = pxBlock->pxNextFreeBlock;
-            } while( pxBlock != pxEnd );
+            }
+            pxBlock = pxBlock->pxNextFreeBlock;
         }
     }
     ( void ) xTaskResumeAll();
 
     pxHeapStats->xSizeOfLargestFreeBlockInBytes = xMaxSize;
-    pxHeapStats->xSizeOfSmallestFreeBlockInBytes = xMinSize;
+    pxHeapStats->xSizeOfSmallestFreeBlockInBytes = ( xBlocks == 0 ) ? 0 : xMinSize;
     pxHeapStats->xNumberOfFreeBlocks = xBlocks;
 
     taskENTER_CRITICAL();

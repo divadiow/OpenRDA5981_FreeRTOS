@@ -144,6 +144,24 @@ for lo, hi in ((base, end), (0x180000, 0x198000)):
     u.mem_write(hi - 9, b"Z")
     run("vPortFree", p)
     assert rd(s["xFreeBytesRemaining"]) == available
+
+# When the two regions are completely allocated the free list can consist
+# solely of its end marker. The debug report must be safe in this state.
+stats = 0x20000000
+for reverse in (False, True):
+    iram = run("pvPortMalloc", end - base - 16)
+    dram = run("pvPortMalloc", 0x18000 - 16)
+    assert iram and dram and run("_malloc_r", rd(s["_impure_ptr"]), 1) == 0
+    run("vPortGetHeapStats", stats)
+    # Available bytes, largest block, smallest block and number of blocks.
+    assert not stopped and bytes(u.mem_read(stats, 16)) == bytes(16)
+    for block in ((dram, iram) if reverse else (iram, dram)):
+        run("_free_r", rd(s["_impure_ptr"]), block)
+    run("vPortGetHeapStats", stats)
+    assert rd(stats) == available and rd(stats + 4) == 0x18000 - 8
+    assert rd(stats + 8) == end - base - 8 and rd(stats + 12) == 2
+print("Heap exhaustion, debug statistics and recovery in both free orders OK")
+
 start()
 run("entry_main", stop=["vTaskStartScheduler"])
 assert stopped == "vTaskStartScheduler"
