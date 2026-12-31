@@ -554,8 +554,6 @@ void *__wrap_calloc(size_t n, size_t size)
     return ptr;
 }
 
-void *pvPortRealloc(void *ptr, size_t size);
-
 void* aos_malloc(unsigned int size)
 {
     return pvPortMalloc(size);

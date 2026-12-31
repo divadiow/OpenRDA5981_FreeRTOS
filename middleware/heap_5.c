@@ -576,377 +576,173 @@ void vPortGetHeapStats( HeapStats_t * pxHeapStats )
     }
     taskEXIT_CRITICAL();
 }
-#if 1
-/*
- * pvPortRealloc - Reallocate memory block size
- *
- * Description: Resize an allocated memory block, attempting to expand or shrink
- * the block in place. If in-place resize is not possible, allocate a new block
- * and copy the data.
- *
- * Parameters:
- *   pv          - Pointer to the previously allocated memory block
- *   xWantedSize - New requested size of user data (in bytes)
- *
- * Return Value:
- *   On success: Pointer to the new memory block (may be the same as original)
- *   On failure: NULL
- *
- * Behavior:
- *   1) If pv == NULL, behaves like pvPortMalloc(xWantedSize).
- *   2) If xWantedSize == 0, behaves like vPortFree(pv) and returns NULL.
- *   3) Align the requested size and include the block header size; if the aligned
- *      size is invalid, return NULL.
- *   4) If the aligned requested size is <= current block size, shrink in place and
- *      insert any sufficiently large remainder as a free block.
- *   5) If expansion is required and there are enough free bytes in the heap, try to
- *      expand into adjacent free blocks in this order:
- *        - Merge with next free block if it is immediately after the current block.
- *        - Merge with previous free block if it is immediately before the current block.
- *        - Merge with both previous and next if combined they provide enough space.
- *      If none of the above succeed, fall back to allocating a new block, memcpy'ing
- *      the payload and freeing the old block.
- */
+
+#if ( configSUPPORT_HEAP_REALLOC == 1 )
+
 void * pvPortRealloc( void * pv,
                       size_t xWantedSize )
 {
-    BlockLink_t * pxBlock;
+    BlockLink_t * pxLink;
+    BlockLink_t * pxBeforePreceding = NULL;
+    BlockLink_t * pxPreceding;
+    BlockLink_t * pxFollowing;
     BlockLink_t * pxNewBlockLink;
-    BlockLink_t * pxNextFreeBlock;
-    BlockLink_t * pxPreviousFreeBlock;
-    BlockLink_t * pxBeforePreviousFreeBlock;
-    uint8_t * puc;
+    size_t xOldSize, xNewSize = 0, xBlockSize;
+    size_t xPrecedingSize = 0, xFollowingSize = 0;
     void * pvReturn = NULL;
-    size_t xAlignedWantedSize;
-    size_t xAdditionalRequiredSize;
-    size_t xCurrentBlockSize;
-    size_t xRemainingBlockSize;
-    size_t xNextBlockSize;
-    size_t xPreviousBlockSize;
-    BaseType_t xHasNextBlock;
-    BaseType_t xHasPreviousBlock;
 
-    /* Ensure the end marker has been set up. */
-    configASSERT( pxEnd );
-
-    /* If pv is NULL behave like malloc. */
     if( pv == NULL )
     {
         pvReturn = pvPortMalloc( xWantedSize );
-        goto realloc_exit;
     }
-
-    /* If requested size is zero behave like free. */
-    if( xWantedSize == 0 )
+    else if( xWantedSize == 0 )
     {
         vPortFree( pv );
-        pvReturn = NULL;
-        goto realloc_exit;
-    }
-
-    /* Calculate the internal aligned size including the header. */
-    xAlignedWantedSize = xWantedSize;
-
-    /* Add the header size and check for overflow. */
-    if( heapADD_WILL_OVERFLOW( xAlignedWantedSize, xHeapStructSize ) == 0 )
-    {
-        xAlignedWantedSize += xHeapStructSize;
-
-        /* Ensure byte alignment. */
-        if( ( xAlignedWantedSize & portBYTE_ALIGNMENT_MASK ) != 0x00 )
-        {
-            xAdditionalRequiredSize = portBYTE_ALIGNMENT - ( xAlignedWantedSize & portBYTE_ALIGNMENT_MASK );
-
-            if( heapADD_WILL_OVERFLOW( xAlignedWantedSize, xAdditionalRequiredSize ) == 0 )
-            {
-                xAlignedWantedSize += xAdditionalRequiredSize;
-            }
-            else
-            {
-                /* Overflow -> invalid request. */
-                xAlignedWantedSize = 0;
-            }
-        }
-        else
-        {
-            mtCOVERAGE_TEST_MARKER();
-        }
     }
     else
     {
-        xAlignedWantedSize = 0;
-    }
+        /* The block being resized will have a BlockLink_t structure
+         * immediately before it. */
+        pxLink = ( void * ) ( ( ( uint8_t * ) pv ) - xHeapStructSize );
 
-    /* Validate the aligned size. */
-    if( ( xAlignedWantedSize == 0 ) || ( heapBLOCK_SIZE_IS_VALID( xAlignedWantedSize ) == 0 ) )
-    {
-        pvReturn = NULL;
-        goto realloc_exit;
-    }
+        heapVALIDATE_BLOCK_POINTER( pxLink );
+        configASSERT( heapBLOCK_IS_ALLOCATED( pxLink ) != 0 );
+        configASSERT( pxLink->pxNextFreeBlock == heapPROTECT_BLOCK_POINTER( NULL ) );
 
-    /* Get the block header for the allocated block. */
-    puc = ( uint8_t * ) pv;
-    puc -= xHeapStructSize;
-    pxBlock = ( BlockLink_t * ) puc;
-
-    heapVALIDATE_BLOCK_POINTER( pxBlock );
-    configASSERT( heapBLOCK_IS_ALLOCATED( pxBlock ) );
-
-    /* Current block size without the allocated bit. */
-    xCurrentBlockSize = pxBlock->xBlockSize & ~heapBLOCK_ALLOCATED_BITMASK;
-
-    /* 1) Shrink in place if possible. */
-    if( xAlignedWantedSize <= xCurrentBlockSize )
-    {
-        xRemainingBlockSize = xCurrentBlockSize - xAlignedWantedSize;
-
-        /* Only split if the remaining space is large enough to form a free block. */
-        if( xRemainingBlockSize > heapMINIMUM_BLOCK_SIZE )
+        if( ( heapBLOCK_IS_ALLOCATED( pxLink ) != 0 ) &&
+            ( pxLink->pxNextFreeBlock == heapPROTECT_BLOCK_POINTER( NULL ) ) )
         {
-            vTaskSuspendAll();
+            xOldSize = pxLink->xBlockSize & ~heapBLOCK_ALLOCATED_BITMASK;
+
+            /* Size the block as pvPortMalloc() would - large enough to also
+             * hold a BlockLink_t structure and rounded up to the byte
+             * alignment.  xNewSize is left as 0 if that would overflow. */
+            if( heapADD_WILL_OVERFLOW( xWantedSize, xHeapStructSize + ( size_t ) portBYTE_ALIGNMENT_MASK ) == 0 )
             {
-                /* Set the block to the new size and mark as allocated. */
-                pxBlock->xBlockSize = xAlignedWantedSize;
-                heapALLOCATE_BLOCK( pxBlock );
-
-                /* Create a new free block from the remainder and insert it. */
-                pxNewBlockLink = ( BlockLink_t * ) ( ( ( uint8_t * ) pxBlock ) + xAlignedWantedSize );
-                configASSERT( ( ( ( size_t ) pxNewBlockLink ) & portBYTE_ALIGNMENT_MASK ) == 0 );
-
-                pxNewBlockLink->xBlockSize = xRemainingBlockSize;
-                xFreeBytesRemaining += xRemainingBlockSize;
-                prvInsertBlockIntoFreeList( pxNewBlockLink );
-            }
-            ( void ) xTaskResumeAll();
-        }
-        else
-        {
-            /* Remainder too small to split. */
-            mtCOVERAGE_TEST_MARKER();
-        }
-        pvReturn = pv;
-        goto realloc_exit;
-    }
-    /* 2) Expansion path: try to use adjacent free blocks if overall free bytes suffice. */
-    else if( ( xAlignedWantedSize - xCurrentBlockSize ) <= xFreeBytesRemaining )
-    {
-        vTaskSuspendAll();
-        {
-            /* Walk the free list to find the free blocks immediately before and after pxBlock. */
-            pxBeforePreviousFreeBlock = &xStart;
-            pxPreviousFreeBlock = &xStart;
-            pxNextFreeBlock = heapPROTECT_BLOCK_POINTER( xStart.pxNextFreeBlock );
-            heapVALIDATE_BLOCK_POINTER( pxNextFreeBlock );
-
-            while( ( pxNextFreeBlock < pxBlock ) && ( pxNextFreeBlock->pxNextFreeBlock != heapPROTECT_BLOCK_POINTER( NULL ) ) )
-            {
-                pxBeforePreviousFreeBlock = pxPreviousFreeBlock;
-                pxPreviousFreeBlock = pxNextFreeBlock;
-                pxNextFreeBlock = heapPROTECT_BLOCK_POINTER( pxNextFreeBlock->pxNextFreeBlock );
-                heapVALIDATE_BLOCK_POINTER( pxNextFreeBlock );
+                xNewSize = ( xWantedSize + xHeapStructSize + ( size_t ) portBYTE_ALIGNMENT_MASK ) & ~( ( size_t ) portBYTE_ALIGNMENT_MASK );
             }
 
-            /* Check if next is immediately after current. */
-            if( ( pxNextFreeBlock != pxEnd ) &&
-                ( ( ( size_t ) pxBlock + xCurrentBlockSize ) == ( size_t ) pxNextFreeBlock ) )
+            if( ( xNewSize != 0 ) && ( heapBLOCK_SIZE_IS_VALID( xNewSize ) != 0 ) )
             {
-                xHasNextBlock = pdTRUE;
-            }
-            else
-            {
-                xHasNextBlock = pdFALSE;
-            }
-
-            /* Check if previous is immediately before current. */
-            if( ( pxPreviousFreeBlock != &xStart ) &&
-                ( ( ( size_t ) pxPreviousFreeBlock + pxPreviousFreeBlock->xBlockSize ) == ( size_t ) pxBlock ) )
-            {
-                xHasPreviousBlock = pdTRUE;
-            }
-            else
-            {
-                xHasPreviousBlock = pdFALSE;
-            }
-
-            /* Compute required extra size and neighbor sizes. */
-            xRemainingBlockSize = xAlignedWantedSize - xCurrentBlockSize;
-            xNextBlockSize = pxNextFreeBlock->xBlockSize;
-            xPreviousBlockSize = pxPreviousFreeBlock->xBlockSize;
-            configASSERT( heapBLOCK_SIZE_IS_VALID( xNextBlockSize ) != 0 );
-            configASSERT( heapBLOCK_SIZE_IS_VALID( xPreviousBlockSize ) != 0 );
-
-            /* a) If next exists and is large enough, merge with next. */
-            if( ( xHasNextBlock == pdTRUE ) &&
-                ( xNextBlockSize >= xRemainingBlockSize ) )
-            {
-                /* Remove next from free list and update free bytes. */
-                pxPreviousFreeBlock->pxNextFreeBlock = pxNextFreeBlock->pxNextFreeBlock;
-                pxNextFreeBlock->pxNextFreeBlock = heapPROTECT_BLOCK_POINTER( NULL );
-                xFreeBytesRemaining -= xNextBlockSize;
-
-                /* Temporarily free the current block for merging. */
-                heapFREE_BLOCK( pxBlock );
-
-                /* Remaining bytes after creating the requested size. */
-                xRemainingBlockSize = xCurrentBlockSize + xNextBlockSize - xAlignedWantedSize;
-
-                if( xRemainingBlockSize > heapMINIMUM_BLOCK_SIZE )
+                vTaskSuspendAll();
                 {
-                    /* Set block to requested size and insert leftover as a free block. */
-                    pxBlock->xBlockSize = xAlignedWantedSize;
+                    /* Find the free blocks either side of the block.  The list is
+                     * ordered by address, so these are the last free block below
+                     * it and the first above it, if they are adjacent. */
+                    for( pxPreceding = &xStart; heapPROTECT_BLOCK_POINTER( pxPreceding->pxNextFreeBlock ) < pxLink; pxPreceding = heapPROTECT_BLOCK_POINTER( pxPreceding->pxNextFreeBlock ) )
+                    {
+                        pxBeforePreceding = pxPreceding;
+                    }
 
-                    pxNewBlockLink = ( BlockLink_t * ) ( ( ( uint8_t * ) pxBlock ) + xAlignedWantedSize );
-                    configASSERT( ( ( ( size_t ) pxNewBlockLink ) & portBYTE_ALIGNMENT_MASK ) == 0 );
+                    pxFollowing = heapPROTECT_BLOCK_POINTER( pxPreceding->pxNextFreeBlock );
 
-                    pxNewBlockLink->xBlockSize = xRemainingBlockSize;
-                    xFreeBytesRemaining += xRemainingBlockSize;
-                    prvInsertBlockIntoFreeList( pxNewBlockLink );
+                    /* End markers are zero sized so are never merged. */
+                    if( ( ( ( uint8_t * ) pxLink ) + xOldSize ) == ( uint8_t * ) pxFollowing )
+                    {
+                        xFollowingSize = pxFollowing->xBlockSize;
+                    }
+
+                    if( ( pxPreceding != &xStart ) &&
+                        ( ( ( ( uint8_t * ) pxPreceding ) + pxPreceding->xBlockSize ) == ( uint8_t * ) pxLink ) )
+                    {
+                        heapVALIDATE_BLOCK_POINTER( pxPreceding );
+                        xPrecedingSize = pxPreceding->xBlockSize;
+                    }
+
+                    xBlockSize = xOldSize;
+
+                    if( xNewSize <= ( xOldSize + xFollowingSize ) )
+                    {
+                        /* Shrinking, or growing into the following free block, so
+                         * resize in place. */
+                        if( xNewSize > xOldSize )
+                        {
+                            pxPreceding->pxNextFreeBlock = pxFollowing->pxNextFreeBlock;
+                            xBlockSize += xFollowingSize;
+                        }
+
+                        pvReturn = pv;
+                    }
+                    else if( xNewSize <= ( xPrecedingSize + xOldSize + xFollowingSize ) )
+                    {
+                        /* Merge with the neighbouring free blocks and move the
+                         * contents down.  pxBeforePreceding cannot be NULL here as
+                         * pxPreceding is not xStart. */
+                        if( xFollowingSize != 0 )
+                        {
+                            pxPreceding->pxNextFreeBlock = pxFollowing->pxNextFreeBlock;
+                        }
+
+                        pxBeforePreceding->pxNextFreeBlock = pxPreceding->pxNextFreeBlock;
+                        xBlockSize += xPrecedingSize + xFollowingSize;
+                        pxLink = pxPreceding;
+                        pvReturn = ( void * ) ( ( ( uint8_t * ) pxLink ) + xHeapStructSize );
+                        ( void ) memmove( pvReturn, pv, xOldSize - xHeapStructSize );
+                    }
+                    else
+                    {
+                        mtCOVERAGE_TEST_MARKER();
+                    }
+
+                    if( pvReturn != NULL )
+                    {
+                        if( ( xBlockSize - xNewSize ) > heapMINIMUM_BLOCK_SIZE )
+                        {
+                            /* Return the excess to the free list. */
+                            pxNewBlockLink = ( void * ) ( ( ( uint8_t * ) pxLink ) + xNewSize );
+                            pxNewBlockLink->xBlockSize = xBlockSize - xNewSize;
+                            xBlockSize = xNewSize;
+
+                            #if ( configHEAP_CLEAR_MEMORY_ON_FREE == 1 )
+                            {
+                                ( void ) memset( ( ( uint8_t * ) pxNewBlockLink ) + xHeapStructSize, 0, pxNewBlockLink->xBlockSize - xHeapStructSize );
+                            }
+                            #endif
+
+                            prvInsertBlockIntoFreeList( pxNewBlockLink );
+                        }
+
+                        /* Whatever was merged in or split off, the free space
+                         * changes by the difference in the block's size. */
+                        xFreeBytesRemaining += xOldSize;
+                        xFreeBytesRemaining -= xBlockSize;
+
+                        if( xFreeBytesRemaining < xMinimumEverFreeBytesRemaining )
+                        {
+                            xMinimumEverFreeBytesRemaining = xFreeBytesRemaining;
+                        }
+
+                        pxLink->xBlockSize = xBlockSize;
+                        heapALLOCATE_BLOCK( pxLink );
+                        pxLink->pxNextFreeBlock = heapPROTECT_BLOCK_POINTER( NULL );
+
+                        traceFREE( pv, xOldSize );
+                        traceMALLOC( pvReturn, xBlockSize );
+                    }
                 }
-                else
-                {
-                    /* Leftover too small, keep as part of allocated block. */
-                    pxBlock->xBlockSize = xCurrentBlockSize + xNextBlockSize;
-                }
-
-                /* Mark merged block as allocated. */
-                heapALLOCATE_BLOCK( pxBlock );
-                pvReturn = pv;
+                ( void ) xTaskResumeAll();
             }
-            /* b) If previous exists and is large enough, merge with previous (data must be moved). */
-            else if( ( xHasPreviousBlock == pdTRUE ) &&
-                     ( xPreviousBlockSize >= xRemainingBlockSize ) )
+
+            if( pvReturn == NULL )
             {
-                /* Remove previous from free list and update free bytes. */
-                pxBeforePreviousFreeBlock->pxNextFreeBlock = pxPreviousFreeBlock->pxNextFreeBlock;
-                pxPreviousFreeBlock->pxNextFreeBlock = heapPROTECT_BLOCK_POINTER( NULL );
-                xFreeBytesRemaining -= xPreviousBlockSize;
+                /* Move the block.  This is only reached when growing, so all
+                 * of the old contents fit in the new block. */
+                pvReturn = pvPortMalloc( xWantedSize );
 
-                heapFREE_BLOCK( pxBlock );
-
-                /* Move the payload forward into the previous block's payload area. */
-                puc = ( uint8_t * ) pxPreviousFreeBlock;
-                puc += xHeapStructSize;
-                /* Ensure memmove length will not underflow. */
-                configASSERT( heapSUBTRACT_WILL_UNDERFLOW( xCurrentBlockSize, xHeapStructSize ) == 0 );
-                ( void ) memmove( puc, pv, xCurrentBlockSize - xHeapStructSize );
-
-                /* Remaining bytes after creating the requested size. */
-                xRemainingBlockSize = xCurrentBlockSize + xPreviousBlockSize - xAlignedWantedSize;
-
-                if( xRemainingBlockSize > heapMINIMUM_BLOCK_SIZE )
+                if( pvReturn != NULL )
                 {
-                    /* previous becomes the allocated block of requested size, insert leftover. */
-                    pxPreviousFreeBlock->xBlockSize = xAlignedWantedSize;
-
-                    pxNewBlockLink = ( BlockLink_t * ) ( ( ( uint8_t * ) pxPreviousFreeBlock ) + xAlignedWantedSize );
-                    configASSERT( ( ( ( size_t ) pxNewBlockLink ) & portBYTE_ALIGNMENT_MASK ) == 0 );
-
-                    pxNewBlockLink->xBlockSize = xRemainingBlockSize;
-                    xFreeBytesRemaining += xRemainingBlockSize;
-                    prvInsertBlockIntoFreeList( pxNewBlockLink );
+                    ( void ) memcpy( pvReturn, pv, xOldSize - xHeapStructSize );
+                    vPortFree( pv );
                 }
-                else
-                {
-                    /* Leftover too small, treat entire previous+current as allocated. */
-                    pxPreviousFreeBlock->xBlockSize = xCurrentBlockSize + xPreviousBlockSize;
-                }
-
-                heapALLOCATE_BLOCK( pxPreviousFreeBlock );
-                /* Return the payload pointer in the previous block. */
-                pvReturn = ( void * ) puc;
             }
-            /* c) If both neighbors exist and combined are large enough, merge both sides (move data). */
-            else if( ( xHasNextBlock == pdTRUE ) &&
-                     ( xHasPreviousBlock == pdTRUE ) &&
-                     ( ( xNextBlockSize + xPreviousBlockSize ) >= xRemainingBlockSize ) )
-            {
-                /* Remove both previous and next from the free list and update free bytes. */
-                pxBeforePreviousFreeBlock->pxNextFreeBlock = pxNextFreeBlock->pxNextFreeBlock;
-                pxNextFreeBlock->pxNextFreeBlock = heapPROTECT_BLOCK_POINTER( NULL );
-                pxPreviousFreeBlock->pxNextFreeBlock = heapPROTECT_BLOCK_POINTER( NULL );
-                xFreeBytesRemaining -= xNextBlockSize + xPreviousBlockSize;
-
-                heapFREE_BLOCK( pxBlock );
-
-                /* Move payload forward into previous block's payload area. */
-                puc = ( uint8_t * ) pxPreviousFreeBlock;
-                puc += xHeapStructSize;
-                configASSERT( heapSUBTRACT_WILL_UNDERFLOW( xCurrentBlockSize, xHeapStructSize ) == 0 );
-                ( void ) memmove( puc, pv, xCurrentBlockSize - xHeapStructSize );
-
-                /* Remaining bytes after allocation. */
-                xRemainingBlockSize = xCurrentBlockSize + xNextBlockSize + xPreviousBlockSize - xAlignedWantedSize;
-
-                if( xRemainingBlockSize > heapMINIMUM_BLOCK_SIZE )
-                {
-                    pxPreviousFreeBlock->xBlockSize = xAlignedWantedSize;
-
-                    pxNewBlockLink = ( BlockLink_t * ) ( ( ( uint8_t * ) pxPreviousFreeBlock ) + xAlignedWantedSize );
-                    configASSERT( ( ( ( size_t ) pxNewBlockLink ) & portBYTE_ALIGNMENT_MASK ) == 0 );
-
-                    pxNewBlockLink->xBlockSize = xRemainingBlockSize;
-                    xFreeBytesRemaining += xRemainingBlockSize;
-                    prvInsertBlockIntoFreeList( pxNewBlockLink );
-                }
-                else
-                {
-                    pxPreviousFreeBlock->xBlockSize = xCurrentBlockSize + xNextBlockSize + xPreviousBlockSize;
-                }
-
-                heapALLOCATE_BLOCK( pxPreviousFreeBlock );
-                pvReturn = ( void * ) puc;
-            }
-            else
-            {
-                /* None of the merge strategies worked on this path. */
-                mtCOVERAGE_TEST_MARKER();
-            }
-
-            /* Update historical minimum free bytes. */
-            if( xFreeBytesRemaining < xMinimumEverFreeBytesRemaining )
-            {
-                xMinimumEverFreeBytesRemaining = xFreeBytesRemaining;
-            }
-            else
-            {
-                mtCOVERAGE_TEST_MARKER();
-            }
-        }
-        ( void ) xTaskResumeAll();
-    }
-    else
-    {
-        /* Not enough free bytes in the entire heap to satisfy expansion. */
-        pvReturn = NULL;
-        goto realloc_exit;
-    }
-
-    /* If still NULL, fall back to allocating a new block and copying the payload. */
-    if( pvReturn == NULL )
-    {
-        puc = pvPortMalloc( xWantedSize );
-
-        if( puc != NULL )
-        {
-            /* Copy the old payload (old payload size = xCurrentBlockSize - xHeapStructSize). */
-            configASSERT( heapSUBTRACT_WILL_UNDERFLOW( xCurrentBlockSize, xHeapStructSize ) == 0 );
-            ( void ) memcpy( puc, pv, xCurrentBlockSize - xHeapStructSize );
-            vPortFree( pv );
-
-            pvReturn = ( void * ) puc;
-        }
-        else
-        {
-            mtCOVERAGE_TEST_MARKER();
         }
     }
 
-realloc_exit:
-    /* Ensure returned pointer is properly aligned (NULL also satisfies this). */
-    configASSERT( ( ( size_t ) pvReturn & ( size_t ) portBYTE_ALIGNMENT_MASK ) == 0 );
     return pvReturn;
 }
-#endif /* if ( configSUPPORT_HEAP_REALLOC == 1 ) */
+
+#endif /* configSUPPORT_HEAP_REALLOC */
+/*-----------------------------------------------------------*/
 
 extern uint8_t __IramLeft[], __StackLimit[], __HeapBase[], __HeapLimit[];
 

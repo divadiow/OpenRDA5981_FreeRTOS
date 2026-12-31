@@ -369,6 +369,24 @@ print("EasyFlash save, read, power-cycle and reload OK")
 start()
 run("vPortInitialiseBlocks")
 assert "_sbrk" not in s and "_sbrk_r" not in s
+# Grow into a preceding hole with overlapping data. Including the following
+# hole lets heap_5 return a 32-byte block instead of wasting a 16-byte tail.
+left, p, right, guard = [run("pvPortMalloc", n) for n in (32, 256, 8, 8)]
+payload = bytes(range(256))
+u.mem_write(p, payload)
+run("vPortFree", left)
+run("vPortFree", right)
+before = rd(s["xFreeBytesRemaining"])
+q = run("__wrap_realloc", p, 280)
+assert q == left and bytes(u.mem_read(q, 256)) == payload
+assert rd(s["xFreeBytesRemaining"]) == before - 24
+assert run("__wrap_realloc", q, 0xffffffff) == 0
+assert trace.count("vApplicationMallocFailedHook") == 1
+assert bytes(u.mem_read(q, 256)) == payload
+run("vPortFree", q)
+run("vPortFree", guard)
+assert rd(s["xFreeBytesRemaining"]) == available
+print("Overlapping realloc, free space and failure recovery OK")
 # Cross the newlib and public allocation APIs in both directions.
 reent = rd(s["_impure_ptr"])
 p = run("_calloc_r", reent, 47, 4)
