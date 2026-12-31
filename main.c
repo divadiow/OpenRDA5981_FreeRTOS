@@ -42,7 +42,7 @@ void entry_main(void)
         rda_get_random_bytes(macaddr, sizeof macaddr);
         macaddr[0] = (macaddr[0] & 0xfe) | 2;
     }
-    if (xTaskCreate(obk_task, "OpenBeken", 2048, NULL, 15, NULL) != pdPASS)
+    if (xTaskCreate(obk_task, "OpenBeken", 1536, NULL, 15, NULL) != pdPASS)
         vAssertCalled(__FILE__, __LINE__);
     printf("RDA5981 FreeRTOS: starting scheduler\r\n");
     vTaskStartScheduler();

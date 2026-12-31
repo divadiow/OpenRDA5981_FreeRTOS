@@ -377,10 +377,16 @@ for i in range(1000):
     old,v=slots.get(k,(0,b''))
     length=rng.choice([0,0,1,3,256,1024,8192,16000,55000,rng.randrange(1,3000)])
     if old and not length:
-        run("vPortFree",old)
+        if i % 3:
+            run("_free_r", reent, old)
+        else:
+            run("vPortFree", old)
         del slots[k]
         continue
-    ptr=run("__wrap_realloc",old,length)
+    if length and i % 2:
+        ptr = run("_realloc_r", reent, old, length)
+    else:
+        ptr = run("__wrap_realloc", old, length)
     assert not stopped, i
     if not ptr:
         if old: assert bytes(u.mem_read(old,len(v)))==v
@@ -395,7 +401,7 @@ for ptr,v in slots.values():
     assert bytes(u.mem_read(ptr,len(v)))==v
     run("vPortFree", ptr)
 assert rd(s["xFreeBytesRemaining"])==available,(rd(s["xFreeBytesRemaining"]), available)
-print("1000 allocator operations OK, all space recovered")
+print("1000 mixed allocator operations OK, all space recovered")
 # newlib keeps a cache for decimal conversion. It must stabilise after warm-up.
 for iteration in range(4):
     for num in (b"31.45", b"1.234567890123456789e-200", b"9.99999999999999e298"):
@@ -465,20 +471,25 @@ reports = []
 def capture_log(uc, addr, size, data):
     if bytes(uc.mem_read(reg(2), 12)) == b"RDA heap min":
         sp = uc.reg_read(UC_ARM_REG_SP)
-        reports.append((reg(3), rd(sp), rd(sp + 4), rd(sp + 8)))
+        reports.append((reg(3), rd(sp), rd(sp + 4), rd(sp + 8), rd(sp + 12)))
     uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
 
 logger = u.hook_add(UC_HOOK_CODE, capture_log, begin=s["addLogAdv"], end=s["addLogAdv"])
 run("HAL_PrintNetworkInfo")
 assert not stopped and not reports and "uxTaskGetStackHighWaterMark" not in trace
+run("QuickTick_StartThread")
+assert not stopped and rd(s["uxCurrentNumberOfTasks"]) == 8
+print("Heap after Wi-Fi task creation and QuickTick", rd(s["xFreeBytesRemaining"]))
 wr(s["g_loglevel"], 4)
 run("HAL_PrintNetworkInfo")
 assert not stopped and len(reports) == 1, (reports, trace[-20:])
-minimum, largest, main_spare, timer_spare = reports[0]
+minimum, largest, main_spare, timer_spare, quick_spare = reports[0]
 assert 0 < minimum <= rd(s["xFreeBytesRemaining"])
 assert 0 < largest <= rd(s["xFreeBytesRemaining"])
-assert 4096 < main_spare < 8192 and 4096 < timer_spare < 8192
-print("Debug heap minimum, largest block and main/timer spare bytes", reports[0])
+# Only initial exception frames have been placed on these synthetic stacks.
+assert 5888 < main_spare < 6144 and 3840 < timer_spare < 4096
+assert 3840 < quick_spare < 4096
+print("Debug heap minimum, largest block and main/timer/quick spare bytes", reports[0])
 u.hook_del(logger)
 wr(s["g_loglevel"], 3)
 
@@ -585,6 +596,51 @@ for events, expected, status in [
     assert run("rda_sem_wait", ack, 0) == 0
     run("rda_sem_delete", ack)
 print("STA stale event, late IPv4, timeout boundary, DHCP and association retries OK")
+
+# Exercise the normal OBK boot path and scheduled commands on a fresh CPU.
+# Use an erased configuration and stand in for task delays and radio bring-up.
+start()
+u.hook_add(UC_HOOK_MEM_READ, nvic_read, begin=0xe000e400, end=0xe000e400)
+wr(0xe000ed08, 0)
+flash = bytearray([255]) * 0x100000
+run("Reset_Handler", stop=["prvPortStartFirstTask"])
+assert stopped == "prvPortStartFirstTask"
+u.reg_write(UC_ARM_REG_BASEPRI, 0)
+u.reg_write(UC_ARM_REG_PRIMASK, 0)
+startup_test = True
+run("obk_task", 0, stop=["rda_msleep"])
+assert stopped == "rda_msleep"
+startup_test = False
+
+def skip_delay(uc, addr, size, data):
+    uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
+
+for name in ("rda_msleep", "vTaskDelay"):
+    u.hook_add(UC_HOOK_CODE, skip_delay, begin=s[name], end=s[name])
+
+def stack_test(fn):
+    # The harness runs a single call at a time on the 4 KiB scratch stack.
+    u.mem_write(0x11f000, b"\xa5" * 4096)
+    run(fn, 0)
+    assert not stopped
+    return len(bytes(u.mem_read(0x11f000, 4096)).lstrip(b"\xa5"))
+
+main_used = stack_test("Main_Init")
+assert "QuickTick_StartThread" in trace and "HTTPServer_Start" in trace
+initial = rd(s["xFreeBytesRemaining"])
+assert initial >= 100 * 1024, initial  # default build, before starting the radio
+peak = 0
+for cycle in range(4):
+    for cmd in (b"SetChannel 1 100", b"loglevel 4", b"backlog SetChannel 1 20; SetChannel 2 25", b"loglevel 3"):
+        u.mem_write(0x20000000, cmd + b"\0")
+        run("RepeatingEvents_AddRepeatingEvent", 0x20000000, 0, 1, 5)
+        peak = max(peak, stack_test("QuickTick"))
+        assert "CMD_ExecuteCommand" in trace
+    if not cycle:
+        warm = rd(s["xFreeBytesRemaining"])
+    assert rd(s["xFreeBytesRemaining"]) == warm, (cycle, warm, rd(s["xFreeBytesRemaining"]))
+assert main_used < 3072 and peak < 3072
+print("OBK init free", initial, "main/quick stack touched", main_used, peak, "steady command heap", warm)
 
 # A delayed first wake must not generate several status samples at the same tick.
 start()
