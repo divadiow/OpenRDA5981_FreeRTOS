@@ -60,8 +60,8 @@ extern int sniffer_cb(void *data, unsigned short data_len);
 extern unsigned int filter_backup;
 static void rda59xx_lwip_tcpip_init_irq(void *eh)
 {
-    sys_sem_signal(&rda_lwip_tcpip_inited);
     rda_lwip_tcpip_init_flag = true;
+    sys_sem_signal(&rda_lwip_tcpip_inited);
 }
 
 r_s32 rda59xx_send_wland_msg(rda_msg *msg, r_u32 wait_time)
@@ -130,13 +130,14 @@ static r_s32 rda59xx_sta_init(struct netif *netif)
     if(init_flag == 1)
         return R_NOERR;
     //rda_netif.netif_no = 0;
-    sys_sem_new(&lwip_sta_netif_linked, 0);
-    sys_sem_new(&lwip_sta_netif_has_addr, 0);
+    if (sys_sem_new(&lwip_sta_netif_linked, 0) != ERR_OK) return ERR_DEVICE;
+    if (sys_sem_new(&lwip_sta_netif_has_addr, 0) != ERR_OK) return ERR_DEVICE;
 
     if(rda_lwip_tcpip_init_flag == false){
-        sys_sem_new(&rda_lwip_tcpip_inited, 0);
+        if (sys_sem_new(&rda_lwip_tcpip_inited, 0) != ERR_OK) return ERR_DEVICE;
         tcpip_init(rda59xx_lwip_tcpip_init_irq, NULL);
         sys_arch_sem_wait(&rda_lwip_tcpip_inited, 0);
+        sys_sem_free(&rda_lwip_tcpip_inited);
     }
 
     r_memset(&lwip_sta_netif, 0, sizeof(struct netif));
@@ -159,12 +160,13 @@ static r_s32 rda59xx_ap_init(struct netif *netif)
         return R_NOERR;
     static int netif_no = 1;
     //rda_netif.netif_no = 1;
-    sys_sem_new(&lwip_ap_netif_linked, 0);
+    if (sys_sem_new(&lwip_ap_netif_linked, 0) != ERR_OK) return ERR_DEVICE;
 
     if(rda_lwip_tcpip_init_flag == false){
-        sys_sem_new(&rda_lwip_tcpip_inited, 0);
+        if (sys_sem_new(&rda_lwip_tcpip_inited, 0) != ERR_OK) return ERR_DEVICE;
         tcpip_init(rda59xx_lwip_tcpip_init_irq, NULL);
         sys_arch_sem_wait(&rda_lwip_tcpip_inited, 0);
+        sys_sem_free(&rda_lwip_tcpip_inited);
     }
 
     r_memset(&lwip_ap_netif, 0, sizeof(struct netif));

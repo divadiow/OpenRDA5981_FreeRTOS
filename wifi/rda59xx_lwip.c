@@ -98,6 +98,7 @@ static err_t rda59xx_low_level_output(struct netif *netif, struct pbuf *p)
     pbuf_header(p, -ETH_PAD_SIZE); /* drop the padding word */
 #endif
 
+    if (p->tot_len > 1514) return ERR_BUF;
     data = (void*)rda59xx_get_databuf();
 
     if(data == NULL){

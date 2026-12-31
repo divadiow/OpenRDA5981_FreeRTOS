@@ -14,8 +14,12 @@ uint8_t macaddr[6];
 
 void obk_task(void *arg)
 {
+    printf("RDA5981 FreeRTOS: starting Wi-Fi, free heap %lu\r\n",
+           (unsigned long)xPortGetFreeHeapSize());
     if (rda59xx_wifi_init() != 0)
         vAssertCalled(__FILE__, __LINE__);
+    printf("RDA5981 FreeRTOS: starting OpenBeken, free heap %lu\r\n",
+           (unsigned long)xPortGetFreeHeapSize());
     Main_Init();
     TickType_t last = xTaskGetTickCount();
     for (;;) {
@@ -38,6 +42,7 @@ void entry_main(void)
     }
     if (xTaskCreate(obk_task, "OpenBeken", 2048, NULL, 15, NULL) != pdPASS)
         vAssertCalled(__FILE__, __LINE__);
+    printf("RDA5981 FreeRTOS: starting scheduler\r\n");
     vTaskStartScheduler();
     vAssertCalled(__FILE__, __LINE__);
 }
