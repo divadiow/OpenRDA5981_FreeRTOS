@@ -143,7 +143,7 @@ SECTIONS
      * values to stack symbols later */
     .stack_dummy :
     {
-        *(.stack)
+        KEEP(*(.stack))
     } > IRAM
 
     /* Set stack top to end of IRAM, and stack limit move down by
@@ -153,23 +153,22 @@ SECTIONS
     PROVIDE(__stack = __StackTop);
 
     /* Check if data + stack exceeds RAM limit */
-    ASSERT(__StackLimit >= __bss_end__, "region IRAM overflowed with stack")
+    ASSERT(__StackLimit >= __IramLeft + 64, "region IRAM overflowed with stack")
 
     __IramLeftLen = __StackLimit - __IramLeft;
 	
-    .heap :
+    /* heap_5 owns spare IRAM and the lower DRAM. Reserve 8 KiB for
+       newlib's internal allocations. Leave radio memory untouched. */
+    .heap (NOLOAD) :
     {
-        __end__ = .;
-        end = __end__;
-        *(.heap*)
+        __HeapBase = .;
+        . += LENGTH(DRAM) - 8K;
         __HeapLimit = .;
+        end = .;
+        __end__ = .;
+        . += 8K;
+        __LibcLimit = .;
     } > DRAM
-
-    PROVIDE(__sbrk_start = ADDR(.heap));
-    PROVIDE(__krbs_start = ADDR(.heap) + SIZEOF(.heap));
-    PROVIDE(heap_start = __sbrk_start);
-    PROVIDE(heap_end      = __HeapLimit);
-    PROVIDE(heap_len      = heap_end -  heap_start);
 
     .ARM.attributes 0 : { *(.ARM.attributes) }
     /* Code can explicitly ask for data to be

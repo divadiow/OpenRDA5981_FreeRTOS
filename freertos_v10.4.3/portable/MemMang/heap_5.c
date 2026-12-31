@@ -960,27 +960,14 @@ realloc_exit:
 }
 #endif /* if ( configSUPPORT_HEAP_REALLOC == 1 ) */
 
-extern uint32_t __end__[];
-extern uint32_t __HeapLimit[];
-extern uint32_t __HeapLimit[];
-extern uint32_t heap_len;
-
-static uint8_t ucHeap[58*1024] __attribute__((aligned(portBYTE_ALIGNMENT)));
-
-static HeapRegion_t xHeapRegions[] = {
-    {ucHeap, sizeof ucHeap},
-    {NULL, 0},
-    {NULL, 0},
-    {NULL, 0},
-};
+extern uint8_t __IramLeft[], __StackLimit[], __HeapBase[], __HeapLimit[];
 
 void vPortInitialiseBlocks(void)
 {
-    //xHeapRegions[1].pucStartAddress = __end__;
-    //xHeapRegions[1].xSizeInBytes = heap_len;
-    //xHeapRegions[1].pucStartAddress = 0x00180000;
-    //xHeapRegions[1].xSizeInBytes = 96 * 1024;
-    xHeapRegions[1].pucStartAddress = 0x40119000;
-    xHeapRegions[1].xSizeInBytes = 28 * 1024;
-    vPortDefineHeapRegions(xHeapRegions);
+    const HeapRegion_t regions[] = {
+        { __IramLeft, (uintptr_t)__StackLimit - (uintptr_t)__IramLeft },
+        { __HeapBase, (uintptr_t)__HeapLimit - (uintptr_t)__HeapBase },
+        { NULL, 0 }
+    };
+    vPortDefineHeapRegions(regions);
 }

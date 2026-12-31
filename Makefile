@@ -115,7 +115,7 @@ CFLAGS = -Os -mcpu=cortex-m4 -mthumb -mthumb-interwork \
 CPPFLAGS = $(CFLAGS)
 
 LDFLAGS = -Wl,--wrap=printf -Wl,--wrap=puts \
-  -Wl,--wrap=malloc -Wl,--wrap=free -Wl,--wrap=realloc \
+  -Wl,--wrap=calloc -Wl,--wrap=malloc -Wl,--wrap=free -Wl,--wrap=realloc \
   -Trda5981x.ld -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 \
   -mfloat-abi=softfp -specs=nano.specs -specs=nosys.specs \
   -Wl,-Map=$(BUILD_DIR)/output.map -fno-lto -nostartfiles \

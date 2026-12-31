@@ -9,6 +9,7 @@
 #include "rda5981.h"
 #include "rda_def.h"
 #include "core_cm4.h"
+#include "cmsis_nvic.h"
 
 #define NO_ERR  0
 #define ERR     -1
@@ -513,32 +514,55 @@ void rda_disable_interrupt(uint32_t vec)
 #include <stdarg.h>
 extern int stdio_uart_inited;
 extern serial_t stdio_uart;
-void __wrap_printf(const char* format, ...)
+int __wrap_printf(const char *format, ...)
 {
-    va_list arg;
-    va_start(arg, format);
-    __wrap_vfprintf(format, arg);
-    va_end(arg);
+    char buffer[192];
+    va_list args;
+    va_start(args, format);
+    int len = vsnprintf(buffer, sizeof buffer, format, args);
+    va_end(args);
+    if (len > 0) {
+        if (!stdio_uart_inited) {
+            serial_init(&stdio_uart, STDIO_UART_TX, STDIO_UART_RX);
+            serial_baud(&stdio_uart, 921600);
+        }
+        for (int i = 0; i < len && i < (int)sizeof buffer - 1; ++i)
+            serial_putc(&stdio_uart, buffer[i]);
+    }
+    return len;
 }
 
-void __wrap_vfprintf(const char* format, va_list arg)
+int __wrap_puts(const char *s)
 {
-    //core_util_critical_section_enter();
-    char buffer[128];
-    int size = vsprintf(buffer, format, arg);
-    if(size > 0)
-    {
-        if(!stdio_uart_inited)
-        {
-            serial_init(&stdio_uart, STDIO_UART_TX, STDIO_UART_RX);
-        }
-        for(int i = 0; i < size; i++)
-        {
-            serial_putc(&stdio_uart, buffer[i]);
-        }
-    }
-    //core_util_critical_section_exit();
+    return __wrap_printf("%s\n", s);
 }
+
+void *_sbrk(ptrdiff_t increment)
+{
+    extern char end[], __LibcLimit[];
+    static char *next = end;
+    char *old = next;
+    if (increment > (ptrdiff_t)((uintptr_t)__LibcLimit - (uintptr_t)old) ||
+        increment < -(ptrdiff_t)((uintptr_t)old - (uintptr_t)end)) {
+        errno = ENOMEM;
+        return (void *)-1;
+    }
+    next += increment;
+    return old;
+}
+
+void *__wrap_calloc(size_t n, size_t size)
+{
+    if (size && n > SIZE_MAX / size)
+        return NULL;
+    void *ptr = pvPortMalloc(n * size);
+    if (ptr)
+        memset(ptr, 0, n * size);
+    return ptr;
+}
+
+void *pvPortRealloc(void *ptr, size_t size);
+
 void* aos_malloc(unsigned int size)
 {
     return pvPortMalloc(size);
