@@ -57,7 +57,10 @@ typedef int                intptr_t;
 typedef unsigned int       uintptr_t;
 
 #define LWIP_MAILBOX_QUEUE  1
-#define LWIP_TIMEVAL_PRIVATE 1
+#include <sys/time.h>
+#include <stdlib.h>
+#include <string.h>
+#define LWIP_TIMEVAL_PRIVATE 0
 #define LWIP_NO_INTTYPES_H  1
 
 #if defined(__GNUC__)

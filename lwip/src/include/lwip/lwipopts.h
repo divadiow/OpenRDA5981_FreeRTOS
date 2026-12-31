@@ -43,7 +43,7 @@
 
 #define TCPIP_THREAD_NAME               "tcp/ip"
 #define TCPIP_THREAD_STACKSIZE          3072
-#define TCPIP_THREAD_PRIO               32
+#define TCPIP_THREAD_PRIO 17
 
 #define DEFAULT_THREAD_STACKSIZE        512
 #define DEFAULT_THREAD_PRIO             1
@@ -110,7 +110,7 @@
   */
 #define MEM_ALIGNMENT                   4
 
-#define MAX_SOCKETS_TCP 12
+#define RDA_MAX_SOCKETS_TCP 12
 #define MAX_LISTENING_SOCKETS_TCP 4
 #define MAX_SOCKETS_UDP 4
 #define TCP_SND_BUF_COUNT 5
@@ -124,7 +124,7 @@
     * Listening sockets for TCP servers do not require the same amount buffer
     * space. Hence do not consider these sockets for memory computation
     */
-#define TCP_MEM_SIZE     (MAX_SOCKETS_TCP * \
+#define TCP_MEM_SIZE     (RDA_MAX_SOCKETS_TCP * \
                                 PBUF_POOL_BUFSIZE * (TCP_SND_BUF/TCP_MSS))
 
     /* Buffer size needed for UDP: Max. number of UDP sockets * Size of pbuf
@@ -157,7 +157,7 @@
         * MEMP_NUM_TCP_PCB: the number of simulatenously active TCP connections.
         * (requires the LWIP_TCP option)
         */
-#define MEMP_NUM_TCP_PCB                MAX_SOCKETS_TCP
+#define MEMP_NUM_TCP_PCB                RDA_MAX_SOCKETS_TCP
 
 #define MEMP_NUM_TCP_PCB_LISTEN         MAX_LISTENING_SOCKETS_TCP
 
@@ -197,7 +197,7 @@
              * given point in time. This number must be sum of max. TCP sockets, max. TCP
              * sockets used for listening, and max. number of UDP sockets
              */
-#define MEMP_NUM_NETCONN	(MAX_SOCKETS_TCP + \
+#define MEMP_NUM_NETCONN	(RDA_MAX_SOCKETS_TCP + \
 	MAX_LISTENING_SOCKETS_TCP + MAX_SOCKETS_UDP)
 
 
@@ -340,7 +340,6 @@
       */
 #define TCP_LISTEN_BACKLOG		1
 
-#define LWIP_PROVIDE_ERRNO		1
 #include <errno.h>
 #define ERRNO				1
 

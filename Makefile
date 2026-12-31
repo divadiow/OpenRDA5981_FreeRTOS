@@ -47,6 +47,7 @@ SRC_C = \
   wifi/rda59xx_lwip.c \
   wifi/rda_sys_wrapper.c \
   main.c \
+  lwip/src/apps/mqtt/mqtt.c \
   lwip/src/api/api_lib.c \
   lwip/src/api/api_msg.c \
   lwip/src/api/err.c \
