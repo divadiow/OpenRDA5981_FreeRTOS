@@ -965,10 +965,10 @@ extern uint32_t __HeapLimit[];
 extern uint32_t __HeapLimit[];
 extern uint32_t heap_len;
 
-static uint8_t ucHeap[58*1024];
+static uint8_t ucHeap[58*1024] __attribute__((aligned(portBYTE_ALIGNMENT)));
 
 static HeapRegion_t xHeapRegions[] = {
-    {ucHeap, configTOTAL_HEAP_SIZE},
+    {ucHeap, sizeof ucHeap},
     {NULL, 0},
     {NULL, 0},
     {NULL, 0},
