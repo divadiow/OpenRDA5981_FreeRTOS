@@ -430,6 +430,21 @@ assert hostname == run("CFG_GetDeviceName")
 assert bytes(u.mem_read(hostname, len(device))) == device
 print("Joined AP RSSI, scan fallback and pre-DHCP hostname OK")
 
+# Exercise real lwIP descriptors, including a gap and descriptor reuse.
+startup_test = False
+capacity = run("LWIP_GetMaxSockets")
+assert capacity == 20 and run("LWIP_GetActiveSockets") == 0
+fds = [run("lwip_socket", 2, kind, 0) for kind in (2, 1, 2)]
+assert len(set(fds)) == 3 and max(fds) < capacity
+assert run("LWIP_GetActiveSockets") == 3
+assert run("lwip_close", fds[1]) == 0 and run("LWIP_GetActiveSockets") == 2
+assert run("lwip_socket", 2, 2, 0) == fds[1]
+assert run("LWIP_GetActiveSockets") == 3
+for fd in fds:
+    assert run("lwip_close", fd) == 0
+assert run("LWIP_GetActiveSockets") == 0
+print("lwIP TCP/UDP socket metrics, close and reuse OK, capacity", capacity)
+
 if len(sys.argv) > 2:
     from ota import check_ota
     start(trace_code=False)
