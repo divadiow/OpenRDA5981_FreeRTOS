@@ -82,6 +82,10 @@ typedef void (*gpio_irq_handler)(uint32_t id, gpio_irq_event event, uint32_t arg
  * @return The GPIO port mask for this pin
  **/
 uint32_t gpio_set(PinName pin);
+
+/* SCU power-down wake is a single pad selector, independent of GPIO IRQs. */
+int gpio_powerdown_selector(int index);
+int gpio_is_powerdown_input(int index);
 /* Checks if gpio object is connected (pin was not initialized with NC)
  * @param pin The pin to be set as GPIO
  * @return 0 if port is initialized with NC

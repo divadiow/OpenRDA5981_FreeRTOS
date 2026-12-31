@@ -114,20 +114,40 @@ void gpio_mode(gpio_t *obj, PinMode mode) {
     pin_mode(obj->pin, mode);
 }
 
+// Since U05, GPIO 2/3/8/14/15/16/17/20/21 have inverted direction bits.
+static uint32_t gpio_input_dir(uint32_t index) {
+    return !(rda_ccfg_hwver() >= 5 && (0x0033C10CUL & (1UL << index)));
+}
+
 void gpio_dir(gpio_t *obj, PinDirection direction) {
-    uint32_t dir = 0x00UL;
     MBED_ASSERT(obj->pin != (PinName)NC);
-    if(PIN_INPUT == direction) {
-        dir = 0x01UL;
-    }
-    if(rda_ccfg_hwver() >= 5) {
-        uint32_t gpio_idx  = pinmap_peripheral(obj->pin, PinMap_GPIO) & 0x001F;
-        /* Since U05, for gpio 2/3/8/14/15/16/17/20/21, 1'b1 means output */
-        if(0x00UL != (0x0033C10CUL & (0x01UL << gpio_idx))) {
-            dir ^= 0x01UL;
-        }
-    }
-    *obj->reg_dir = dir;
+    uint32_t index = pinmap_peripheral(obj->pin, PinMap_GPIO) & 0x001F;
+    *obj->reg_dir = gpio_input_dir(index) ^ (direction != PIN_INPUT);
+}
+
+int gpio_powerdown_selector(int index) {
+    /* RDA5981X QFN40 has no GPIO10/11 pads. The vendor UART Wi-Fi
+     * AT+WAKESRC example compresses IO22+ by eight. Only four bits are
+     * available in PWRCTRL, so IO24+ must never wrap onto IO0..3. */
+    if ((index >= 0 && index <= 9) || index == 12 || index == 13)
+        return index;
+    if (index == 22 || index == 23)
+        return index - 8;
+    return -1;
+}
+
+int gpio_is_powerdown_input(int index) {
+    if (gpio_powerdown_selector(index) < 0)
+        return 0;
+
+    /* A peripheral can take the pad after gpio_init(). Check the live mux
+     * and direction without disturbing it. Mirror pin_function/gpio_dir. */
+    PinName pin = PinMap_GPIO[index].pin;
+    uint32_t mux = RDA_PINCFG->IOMUXCTRL[pin >> PORT_SHIFT] >> (3 * (pin & 0xff));
+    uint32_t function = PinMap_GPIO[index].function;
+    if (pin == PB_8 && rda_ccfg_hwver() >= 5)
+        function ^= 1;
+    return (mux & 7) == function && ((RDA_GPIO->DIR >> index) & 1) == gpio_input_dir(index);
 }
 
 static GPIO_IRQ_IDX_T gpio_irq_ava_chidx(void)

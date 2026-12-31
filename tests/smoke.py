@@ -732,17 +732,56 @@ assert command(b"PowerSave 1") == 5 and not flag("g_powersave")
 # timer advances only for the successful case. Nothing here models RF power.
 for bad in (b"0", b"-1", b"42949673", b"4294967297", b"1x", b"2 3"):
     assert command(b"DeepSleep " + bad) == 4, bad
+
+# This single-task harness cannot service the delayed setup AP request.
+wr(s["g_openAP"], 0)
+
+# Mirror GPIO direction bit-band writes into DIR. The wake selector must
+# match a live input, even when its role is absent from the button map.
+u.mem_map(0x42020000, 4096)
+def gpio_direction(uc, access, addr, length, value, data):
+    bit = 1 << ((addr - 0x42020200) // 4)
+    wr(0x40001010, (rd(0x40001010) & ~bit) | (bit if value else 0))
+
+u.hook_add(UC_HOOK_MEM_WRITE, gpio_direction, begin=0x42020200, end=0x4202027f)
+selectors = {i: i for i in (*range(10), 12, 13)}
+selectors.update({22: 14, 23: 15})
+for pin in range(29):
+    assert run("gpio_powerdown_selector", pin) == selectors.get(pin, 0xffffffff)
+for bad in (b"PinDeepSleep -1", b"PinDeepSleep 1x", b"PinDeepSleep 42949673", b"PinDeepSleep 5 -1",
+            b"PinDeepSleep 5 3 1", b"DSEdge 3", b"DSEdge 0 24", b"DSEdge 2 -1", b"DSEdge 1 3x"):
+    assert command(bad) == 4, bad
 assert command(b"PinDeepSleep 10") == 5 and not rd(s["g_bWantPinDeepSleep"])
 assert not rd(s["g_reset"])
+assert command(b"SetPinRole 3 dInput_NoPullUp") == 0
+assert command(b"PinDeepSleep") == 0 and rd(s["rdaWakePin"]) == 3
+assert command(b"DeepSleep 5") == 5
+run("RESET_ScheduleModuleReset", 0)
+assert rd(s["rdaWakePin"]) == 0xffffffff
+assert command(b"SetPinRole 22 Btn") == 0
+assert command(b"PinDeepSleep 5") == 5  # ambiguous
+assert command(b"PinDeepSleep 5 22") == 0
+assert command(b"SetPinRole 22 Rel") == 0  # changed during countdown
+for _ in range(2):
+    run("Main_OnEverySecond", stop=["HAL_RebootModule", "HAL_DisconnectFromWifi", "HAL_RDA5981_DeepSleep"])
+    assert not stopped
+assert not rd(s["g_reset"]) and not flag("otaBusy")
+assert command(b"PinDeepSleep 5 22") == 5 and command(b"PinDeepSleep 5 24") == 5
+assert command(b"PinDeepSleep 0 3") == 0 and run("HAL_RDA5981_TryLockOTA") == 1
+for _ in range(2):
+    run("Main_OnEverySecond", stop=["HAL_RebootModule", "HAL_DisconnectFromWifi", "HAL_RDA5981_DeepSleep"])
+    assert not stopped
+assert not rd(s["g_reset"]) and rd(s["rdaWakePin"]) == 0xffffffff
+u.mem_write(s["otaBusy"], b"\0")
 run("OTA_IncrementProgress", 1)
-assert command(b"DeepSleep 10") == 5
+assert command(b"DeepSleep 10") == 5 and command(b"PinDeepSleep") == 5
 run("OTA_ResetProgress")
 assert command(b"DeepSleep 30") == 0 and command(b"DeepSleep 10") == 5
 run("RESET_ScheduleModuleReset", 1)
 assert not rd(s["rdaSleepSeconds"])
 run("Main_OnEverySecond", stop=["CFG_Save_IfThereArePendingChanges"])
 assert stopped == "CFG_Save_IfThereArePendingChanges"
-assert run("RDA_ScheduleDeepSleep", 10) == 0  # normal reboot already saving
+assert run("RDA_ScheduleDeepSleep", 10, 0xffffffff) == 0  # normal reboot already saving
 run("RESET_ScheduleModuleReset", 0)
 assert command(b"DeepSleep 30") == 0
 assert run("HAL_RDA5981_TryLockOTA") == 1
@@ -751,9 +790,6 @@ for _ in range(2):
     assert not stopped
 assert not rd(s["rdaSleepSeconds"]) and not rd(s["g_reset"])
 u.mem_write(s["otaBusy"], b"\0")
-assert command(b"DeepSleep 30") == 0
-run("Main_OnEverySecond")
-assert rd(s["g_reset"]) == 1
 
 def clock(uc, access, addr, size, value, data):
     wr(addr, (rd(addr) + data) & 0xffffffff)
@@ -771,20 +807,60 @@ def powerdown(uc, access, addr, size, value, data):
         shutdown.append(value)
         uc.reg_write(UC_ARM_REG_PC, 0x18004001)
 
-def timer_model(moving):
+def timer_model(on_write):
     u.mem_map(0xe0001000, 4096)  # DWT cycle counter
     wr(0x40001028, 3 << 16)  # silicon revision 4
     wr(0x40000004, 0x18)
     wr(0x4000000c, 0x5200)
     wr(s["SystemCoreClock"], 160000000)
     u.hook_add(UC_HOOK_MEM_READ, clock, 160000, begin=0xe0001004, end=0xe0001004)
-    if moving:
-        u.hook_add(UC_HOOK_MEM_READ, clock, 1, begin=0x40000024, end=0x40000024)
-    u.hook_add(UC_HOOK_MEM_WRITE, powerdown, begin=0x40000004, end=0x40000004)
+    motion = u.hook_add(UC_HOOK_MEM_READ, clock, 1, begin=0x40000024, end=0x40000024)
+    capture = u.hook_add(UC_HOOK_MEM_WRITE, on_write, begin=0x40000004, end=0x40000004)
+    return motion, capture
 
+# Exercise real command parsing, countdown and register programming. Stop
+# at the power-down write. The physical input and reset are not emulated.
+def pin_stop(uc, access, addr, size, value, data):
+    if value & (1 << 25):
+        shutdown.append(value)
+        uc.reg_write(UC_ARM_REG_PC, 0x18004001)
+
+motion, capture = timer_model(pin_stop)
+assert command(b"SetPinRole 22 Btn") == 0
+assert command(b"SetPinRole 0 dInput_n") == 0
+assert command(b"DSEdge 2") == 0
+for pin, seconds, level, edge in [(0, 0, 1, 2), (3, 5, 0, 2), (22, 0, 0, 1), (22, 5, 1, 0)]:
+    shutdown = []
+    wr(0x4000100c, level << pin)
+    wr(0x40000004, 0x65e18)  # stale GPIO, UART, timer and edge bits
+    if edge != 2:
+        assert command(b"DSEdge %d %d" % (edge, pin)) == 0
+    assert command(b"PinDeepSleep %d %d" % (seconds, pin)) == 0
+    for _ in range(2):
+        run("Main_OnEverySecond", stop=["HAL_RebootModule", "HAL_DisconnectFromWifi"])
+        assert not stopped
+    assert len(shutdown) == 1 and flag("otaBusy")
+    assert trace.index("CFG_Save_IfThereArePendingChanges") < trace.index("HAL_RDA5981_DeepSleep")
+    falling = level if edge == 2 else edge
+    assert (shutdown[0] & 0x5f18) == (8 | (selectors[pin] << 9) | (falling << 14))
+    assert shutdown[0] & 0x60000 == (0x60000 if seconds else 0)
+    assert not seconds or rd(0x40000020) == seconds * 100
+    assert rd(0x4000004c) == 0x18001004 and not rd(0x4000000c) & 0x200
+    u.reg_write(UC_ARM_REG_PRIMASK, 0)
+    u.mem_write(s["otaBusy"], b"\0")
+    run("RESET_ScheduleModuleReset", 0)
+u.hook_del(motion)
+u.hook_del(capture)
+print("GPIO selectors, raw/forced edges, optional timer and wake input validation OK")
+
+assert command(b"DeepSleep 30") == 0
+run("Main_OnEverySecond")
+assert rd(s["g_reset"]) == 1
 # Finish the scheduled sleep with a stalled clock. It must fall back to reboot.
 armed, shutdown = [], []
-timer_model(False)
+wr(0x40000004, 0x18)
+wr(0x4000000c, 0x5200)
+u.hook_add(UC_HOOK_MEM_WRITE, powerdown, begin=0x40000004, end=0x40000004)
 run("Main_OnEverySecond", stop=["HAL_RebootModule", "HAL_DisconnectFromWifi"])
 assert stopped == "HAL_RebootModule" and armed and not shutdown
 assert rd(0x40000020) == 3000 and flag("otaBusy")
@@ -794,8 +870,8 @@ assert "rda_ccfg_ckrst" not in trace and rd(0x4000000c) & 0x200
 for seconds in (1, 30, 42949672):
     start()
     armed, shutdown = [], []
-    timer_model(True)
-    run("HAL_RDA5981_DeepSleep", seconds)
+    timer_model(powerdown)
+    run("HAL_RDA5981_DeepSleep", seconds, 0xffffffff)
     assert not stopped and armed and len(shutdown) == 1
     assert "rda_ccfg_aontmr_cksrc" in trace and "rda_ccfg_ckrst" in trace
 print("Timed power-down, stationary timer, OTA and reboot interlocks OK")
