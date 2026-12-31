@@ -430,6 +430,28 @@ assert hostname == run("CFG_GetDeviceName")
 assert bytes(u.mem_read(hostname, len(device))) == device
 print("Joined AP RSSI, scan fallback and pre-DHCP hostname OK")
 
+# Debug statistics are in bytes and must not walk stacks at normal log level.
+reports = []
+def capture_log(uc, addr, size, data):
+    if bytes(uc.mem_read(reg(2), 12)) == b"RDA heap min":
+        sp = uc.reg_read(UC_ARM_REG_SP)
+        reports.append((reg(3), rd(sp), rd(sp + 4), rd(sp + 8)))
+    uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
+
+logger = u.hook_add(UC_HOOK_CODE, capture_log, begin=s["addLogAdv"], end=s["addLogAdv"])
+run("HAL_PrintNetworkInfo")
+assert not stopped and not reports and "uxTaskGetStackHighWaterMark" not in trace
+wr(s["g_loglevel"], 4)
+run("HAL_PrintNetworkInfo")
+assert not stopped and len(reports) == 1, (reports, trace[-20:])
+minimum, largest, main_spare, timer_spare = reports[0]
+assert 0 < minimum <= rd(s["xFreeBytesRemaining"])
+assert 0 < largest <= rd(s["xFreeBytesRemaining"])
+assert 4096 < main_spare < 8192 and 4096 < timer_spare < 8192
+print("Debug heap minimum, largest block and main/timer spare bytes", reports[0])
+u.hook_del(logger)
+wr(s["g_loglevel"], 3)
+
 # Exercise real lwIP descriptors, including a gap and descriptor reuse.
 startup_test = False
 capacity = run("LWIP_GetMaxSockets")
