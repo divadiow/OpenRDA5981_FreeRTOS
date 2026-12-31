@@ -1,6 +1,8 @@
 #include "lwip/netifapi.h"
 #include "netif/etharp.h"
 #include "lwip/sys.h"
+#include "lwip/dns.h"
+#include "rda59xx_daemon.h"
 
 extern sys_sem_t lwip_sta_netif_linked;
 extern sys_sem_t lwip_sta_netif_has_addr;

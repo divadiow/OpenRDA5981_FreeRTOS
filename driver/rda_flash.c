@@ -1,5 +1,7 @@
 #include "rda_def.h"
 #include "rda_flash.h"
+#include "FreeRTOS.h"
+#include "critical.h"
 
 r_u32 flash_size = 0x100000;
 
@@ -106,9 +108,9 @@ int rda5981_erase_flash(r_u32 addr, r_u32 len)
         len = ((len+SECTOR_SIZE) & (~(SECTOR_SIZE-1)));
     }
 
-    //core_util_critical_section_enter();
+    core_util_critical_section_enter();
     rda5981_spi_erase_partition((void*)addr, len);
-    //core_util_critical_section_exit();
+    core_util_critical_section_exit();
     return 0;
 }
 
@@ -127,6 +129,7 @@ int rda5981_write_flash(r_u32 addr, char *buf, r_u32 len)
     if ((r_u32)buf % 4) {
         temp_buf = pvPortMalloc(len + 3);
         if (temp_buf == NULL) {
+            ret = -1;
             goto out;
         }
         if ((r_u32)temp_buf % 4)

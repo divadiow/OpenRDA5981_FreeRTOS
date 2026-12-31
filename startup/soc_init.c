@@ -1,3 +1,4 @@
+int rda_ccfg_boot(void);
 #include "soc_init.h"
 #include "rda5981.h"
 #include "cmsis_nvic.h"

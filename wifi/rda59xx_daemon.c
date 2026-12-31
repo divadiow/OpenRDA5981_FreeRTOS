@@ -1,6 +1,7 @@
 #include "rda_sys_wrapper.h"
 #include "rda_def.h"
 #include "rda59xx_daemon.h"
+#include "lwip/dns.h"
 #include "lwip/api.h"
 #include "lwip/netifapi.h"
 #include "lwip/sys.h"
@@ -91,32 +92,13 @@ static r_s32 rda59xx_send_daemon_msg(rda_msg *msg, r_u32 wait_time)
     return res;
 }
 
-r_void rda59xx_get_macaddr(r_u8 *macaddr, r_u32 mode)
+r_void rda59xx_get_macaddr(r_u8 *out, r_u32 mode)
 {
-#ifdef DELETE_HFILOP_CODE
-    macaddr[0] = 0xD6;
-    macaddr[1] = 0x71;
-    macaddr[2] = 0x36;
-    macaddr[3] = 0x60;
-    macaddr[4] = 0xD8;
-    macaddr[5] = 0xF0;
-
-    if(mode == 1){
-        if(macaddr[0] & 0x04)
-           macaddr[0] &= 0xFB;
-        else
-           macaddr[0] |= 0x04;
-    }
-#else
-    extern unsigned char *hfilop_layer_get_mac(void);
-    memcpy((char *)macaddr, hfilop_layer_get_mac(), 6);
-    if(mode == 1)
-        macaddr[5] ^= 0x01;
-#endif
-    return;
-    }
-
-
+    extern uint8_t macaddr[6];
+    memcpy(out, macaddr, 6);
+    if (mode == 1)
+        out[0] ^= 0x04;
+}
 
 r_void rda59xx_set_macaddr(r_u8 *macaddr, r_u32 mode)
 {
@@ -632,6 +614,7 @@ static r_void rda59xx_daemon(r_void *arg)
     }
 }
 
+extern void wland_sta_init(void);
 r_s32 rda59xx_wifi_init()
 {
     static r_u32 init_flag = 0, thread_init_flag = 0;
@@ -639,15 +622,14 @@ r_s32 rda59xx_wifi_init()
         return R_NOERR;
     daemon_queue = rda_queue_create(DAEMON_MAILQ_SIZE, sizeof(rda_msg));
     WIFISTACK_PRINT("wifi_init,daemon_q=%d,dae_q is null=%d\r\n",daemon_queue,daemon_queue == NULL ? 1: 0);
+    if (!daemon_queue) return ERR_DEVICE;
     module_state = STATE_INIT;
     rda59xx_set_cb_queue(daemon_queue);
-    rda59xx_sta_init(&lwip_sta_netif);
-    //tcpip_init(NULL, NULL);
-    //maclib_init();
+    if (rda59xx_sta_init(&lwip_sta_netif) != R_NOERR) return ERR_DEVICE;
     if(thread_init_flag == 0){
-    rda_thread_new("maclib_thread", maclib_task, NULL, 512*8, RDA_WIFI_TASK_PRI);
-    rda_thread_new("wland_thread", rda59xx_wland_task, NULL, 512*8, RDA_WIFI_TASK_PRI);
-    rda_thread_new("daemon_thread", rda59xx_daemon, NULL, 512*5, RDA_WIFI_TASK_PRI);
+        if (!rda_thread_new("maclib_thread", maclib_task, NULL, 512*8, RDA_WIFI_TASK_PRI)) return ERR_DEVICE;
+        if (!rda_thread_new("wland_thread", rda59xx_wland_task, NULL, 512*8, RDA_WIFI_TASK_PRI)) return ERR_DEVICE;
+        if (!rda_thread_new("daemon_thread", rda59xx_daemon, NULL, 512*5, RDA_WIFI_TASK_PRI)) return ERR_DEVICE;
         /* Allow the PHY task to detect the initial link state and set up the proper flags */
         rda_msleep(100);//wait for maclib_task running
         thread_init_flag = 1;

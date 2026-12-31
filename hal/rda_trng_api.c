@@ -1,3 +1,4 @@
+#include <stdlib.h>
 #include "rda_dma.h"
 
 #include "rda5981.h"

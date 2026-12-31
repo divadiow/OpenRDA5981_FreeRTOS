@@ -2,54 +2,46 @@
 #include "rda5981.h"
 #include "FreeRTOS.h"
 #include "task.h"
-#include "serial_api.h"
-#include "rda59xx_lwip.h"
-#include "maclib_task.h"
-#include "rda59xx_lwip.h"
-#include "dhcps.h"
-#include "rda5981_sys_data.h"
-#include "rda_sys_wrapper.h"
-#include "rda_def.h"
+#include <string.h>
+#include "soc_init.h"
+#include "trng_api.h"
 #include "rda59xx_daemon.h"
-#include "lwip/api.h"
-#include "lwip/netifapi.h"
-#include "lwip/sys.h"
-#include "maclib_task.h"
+#include "rda5981_sys_data.h"
 
+void Main_Init(void);
+void Main_OnEverySecond(void);
 uint8_t macaddr[6];
 
-void obk_task(void* pvParameters)
+void obk_task(void *arg)
 {
-    rda59xx_wifi_init();
+    if (rda59xx_wifi_init() != 0)
+        vAssertCalled(__FILE__, __LINE__);
     Main_Init();
-    while(1)
-    {
-        vTaskDelay(pdMS_TO_TICKS(1000));
+    TickType_t last = xTaskGetTickCount();
+    for (;;) {
+        vTaskDelayUntil(&last, pdMS_TO_TICKS(1000));
         Main_OnEverySecond();
     }
 }
 
-extern uint32_t __bss_start__[];
-extern uint32_t __bss_end__[];
 void entry_main(void)
 {
-	//memset((void*)__bss_start__, 0, (__bss_end__ - __bss_start__));
-    //memset((void*)0x00180000, 0, (96*1024));
     rda_soc_init();
     vPortInitialiseBlocks();
-    /* tcpip_init calls lwip_init, which owns sys_init. */
-    xTaskCreate(
-        obk_task,
-        "OpenBeken",
-        8 * 256,
-        NULL,
-        15,
-        NULL);
     NVIC_SetPriorityGrouping(0);
-    rda5981_flash_read_mac_addr((unsigned char*)&macaddr);
+    if (rda5981_flash_read_mac_addr(macaddr) || (macaddr[0] & 1) ||
+        !memcmp(macaddr, (uint8_t[6]){0}, 6)) {
+        /* No factory MAC. Use a temporary local unicast address for
+           this boot without rewriting the system data sector. */
+        rda_get_random_bytes(macaddr, sizeof macaddr);
+        macaddr[0] = (macaddr[0] & 0xfe) | 2;
+    }
+    if (xTaskCreate(obk_task, "OpenBeken", 2048, NULL, 15, NULL) != pdPASS)
+        vAssertCalled(__FILE__, __LINE__);
     vTaskStartScheduler();
-	while(1);
+    vAssertCalled(__FILE__, __LINE__);
 }
+
 void vAssertCalled(const char* pcFile, unsigned long ulLine)
 {
     printf("Assert failed in %s at line %lu\n", pcFile, ulLine);

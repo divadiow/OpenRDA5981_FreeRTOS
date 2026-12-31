@@ -63,6 +63,7 @@ typedef void (*wifi_event_cb_t)(WIFI_EVENT evt, void* info);
 #define STATE_AP            BIT5
 #define STATE_P2P           BIT4
 
+r_void rda59xx_get_macaddr(r_u8 *mac, r_u32 mode);
 extern r_s32 rda59xx_wifi_init();
 extern r_s32 rda59xx_wifi_set_event_cb(wifi_event_cb_t cb);
 extern r_s32 rda59xx_sta_connect(rda59xx_sta_info *sta_info);

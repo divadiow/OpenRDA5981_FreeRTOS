@@ -1,3 +1,5 @@
+#include <stdio.h>
+#define mbed_error_printf printf
 /* mbed Microcontroller Library
  * CMSIS-style functionality to support dynamic vectors
  *******************************************************************************

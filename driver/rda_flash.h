@@ -163,5 +163,8 @@ static inline void SPI_FLASH_READ_DATA_FOR_MBED(void *addr, void *buf, r_u32 len
     ((void(*)(void *, void *, r_u32))func)(buf, addr, len);
 }
 
+int rda5981_read_flash(r_u32 addr, char *buf, r_u32 len);
+int rda5981_erase_flash(r_u32 addr, r_u32 len);
+int rda5981_write_flash(r_u32 addr, char *buf, r_u32 len);
 #endif /*_WLAND_FLASH_H_*/
 

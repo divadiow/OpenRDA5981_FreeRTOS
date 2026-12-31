@@ -1,3 +1,4 @@
+#include <stdio.h>
 /*
  * FreeRTOS Kernel V10.4.3 LTS Patch 3
  * Copyright (C) 2020 Amazon.com, Inc. or its affiliates.  All Rights Reserved.

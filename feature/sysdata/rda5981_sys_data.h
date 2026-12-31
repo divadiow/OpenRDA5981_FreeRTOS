@@ -159,6 +159,8 @@ typedef struct
 extern r_s32 rda5981_write_sys_data(r_u8 *data, r_u16 len, r_u32 flag);
 extern r_s32 rda5981_erase_sys_data(r_u32 flag);
 extern r_s32 rda5981_read_sys_data(r_u8 *data, r_u16 len, r_u32 flag);
+r_s32 rda5981_flash_read_mac_addr(r_u8 *mac);
+r_s32 rda5981_flash_write_mac_addr(r_u8 *mac);
 extern r_s32 rda5981_init_sys_data();
 extern r_s32 rda5981_write_sys_data_regs(r_u8 *reg, r_u8 *value, r_u32 flag);
 extern r_s32 rda5981_erase_sys_data_regs(r_u8 *reg, r_u32 flag);

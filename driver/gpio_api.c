@@ -1,3 +1,4 @@
+#include "FreeRTOS.h"
 /* mbed Microcontroller Library
  * Copyright (c) 2006-2013 ARM Limited
  *
@@ -160,7 +161,7 @@ static uint32_t gpio_irq_pinidx(PinName pin)
     }
 
     if(GPIO_NUM == idx) {
-        error("The pin cannot generate interrupt");
+        configASSERT(idx < GPIO_NUM);
     }
     return idx;
 }
