@@ -121,10 +121,36 @@ r_u32 rda59xx_get_module_state()
 }
 
 
+/* Initial DHCP and renewals use the same locked snapshot. DNS can
+ * change on renewal even when lwIP does not signal a new IPv4 address. */
+static bool read_sta_address(rda59xx_bss_info *info)
+{
+    LOCK_TCPIP_CORE();
+    bool ready = netif_is_link_up(&lwip_sta_netif) &&
+                 rda59xx_get_netif_ip(&lwip_sta_netif) != NULL;
+    info->ipaddr = ready ? lwip_sta_netif.ip_addr.addr : 0;
+    info->mask = ready ? lwip_sta_netif.netmask.addr : 0;
+    info->gateway = ready ? lwip_sta_netif.gw.addr : 0;
+    info->dns1 = ready ? dns_getserver(0)->addr : 0;
+    info->dns2 = ready ? dns_getserver(1)->addr : 0;
+    UNLOCK_TCPIP_CORE();
+    return ready;
+}
+
 r_void rda59xx_sta_get_bss_info(rda59xx_bss_info *bss_info)
 {
     r_memcpy(bss_info, &r_bss_info, sizeof(rda59xx_bss_info));
-    return;
+    if (module_state & STATE_STA)
+        read_sta_address(bss_info);
+}
+
+/* Called under lwIP's core lock. Never block or call application code here. */
+void rda59xx_sta_address_changed(void)
+{
+    if (module_state & STATE_STA) {
+        rda_msg msg = { .type = DAEMON_STA_ADDRESS };
+        rda_queue_send(daemon_queue, (r_u32)&msg, 0);
+    }
 }
 
 static r_s32 rda59xx_sta_init(struct netif *netif)
@@ -255,17 +281,7 @@ static bool wait_sta_address(void)
     for (;;) {
         if (ap_pending) return false;
         /* A status event is only a hint. Check again even on timeout. */
-        LOCK_TCPIP_CORE();
-        bool ready = netif_is_link_up(&lwip_sta_netif) &&
-                     rda59xx_get_netif_ip(&lwip_sta_netif) != NULL;
-        if (ready) {
-            r_bss_info.ipaddr = lwip_sta_netif.ip_addr.addr;
-            r_bss_info.mask = lwip_sta_netif.netmask.addr;
-            r_bss_info.gateway = lwip_sta_netif.gw.addr;
-            r_memcpy(&r_bss_info.dns1, dns_getserver(0), sizeof(r_u32));
-            r_memcpy(&r_bss_info.dns2, dns_getserver(1), sizeof(r_u32));
-        }
-        UNLOCK_TCPIP_CORE();
+        bool ready = read_sta_address(&r_bss_info);
         if (ready || expired)
             return ready;
 
@@ -612,6 +628,8 @@ static r_void rda59xx_daemon(r_void *arg)
                 res = rda59xx_scan_internal((rda59xx_scan_info *)msg.arg1);
                 rda_sem_release((r_void *)msg.arg3);
                 break;
+            case DAEMON_STA_ADDRESS:
+                break; /* Refresh after dispatch, including when the queue was full. */
             case DAEMON_STA_POWER_SAVE:
                 power_save = msg.arg1;
                 if ((module_state & (STATE_STA | STATE_AP)) == STATE_STA)
@@ -666,6 +684,12 @@ static r_void rda59xx_daemon(r_void *arg)
             default:
                 r_printf("unknown cmd\r\n");
                 break;
+        }
+        if (module_state & STATE_STA) {
+            bool had_ip = r_bss_info.ipaddr != 0;
+            bool ready = read_sta_address(&r_bss_info);
+            if (had_ip != ready)
+                wifi_event_cb(ready ? EVENT_STA_GOT_IP : EVENT_STA_LOST_IP, NULL);
         }
     }
 }

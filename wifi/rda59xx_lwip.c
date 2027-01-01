@@ -309,9 +309,9 @@ static void rda59xx_sta_netif_link_irq(struct netif *lwip_netif)
 static void rda59xx_sta_netif_status_irq(struct netif *lwip_netif)
 {
     if (netif_is_up(lwip_netif) && rda59xx_get_netif_ip(lwip_netif) != NULL) {
-            sys_sem_signal(&lwip_sta_netif_has_addr);
-        }
-    return;
+        sys_sem_signal(&lwip_sta_netif_has_addr);
+    }
+    rda59xx_sta_address_changed();
 }
 
 
