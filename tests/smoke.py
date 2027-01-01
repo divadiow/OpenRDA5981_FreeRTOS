@@ -720,6 +720,98 @@ def command(line):
 def flag(name):
     return u.mem_read(s[name], 1)[0]
 
+# Exercise the web worker against short reads and the real REST dispatch.
+def web_checks():
+    incoming, outgoing = bytearray(), bytearray()
+    uploaded = []
+    def service(uc, addr, size, name):
+        a, b, c = reg(), reg(1), reg(2)
+        result = 0
+        if name == "lwip_recv":
+            result = min(c, len(incoming), chunk)
+            uc.mem_write(b, bytes(incoming[:result]))
+            del incoming[:result]
+        elif name == "lwip_send":
+            outgoing.extend(uc.mem_read(b, c))
+            result = c
+        elif name == "http_rest_post_flash":
+            uploaded.append(rd(a + 228))  # parsed Content-Length
+        uc.reg_write(UC_ARM_REG_R0, result)
+        uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
+    hooks = [u.hook_add(UC_HOOK_CODE, service, name, begin=s[name], end=s[name])
+             for name in ("lwip_recv", "lwip_send", "lwip_close", "http_rest_post_flash")]
+    def request(packet):
+        incoming[:] = packet
+        outgoing.clear()
+        u.mem_write(0x20000000, struct.pack("<III", 3, 0, 0))
+        run("tcp_client_thread", 0x20000000, stop=["rtos_suspend_thread"])
+        assert stopped == "rtos_suspend_thread" and not incoming
+        return bytes(outgoing)
+    head = b"POST /api/ota HTTP/1.1\r\nHost: 192.168.1.1\r\nContent-Length: 4096\r\n\r\n"
+    for chunk in (1, 40, len(head) - 1, len(head)):
+        request(head)
+    assert uploaded == [4096] * 4, uploaded
+    assert not request(head[:-1]) and len(uploaded) == 4
+    chunk = 13
+    def get(url):
+        return request(b"GET /" + url + b" HTTP/1.1\r\nHost: test\r\n\r\n")
+    assert get(b"api/flash/0-1400").startswith(b"HTTP/1.1 400")
+    data = get(b"api/flash/f4000-500")
+    assert b"Content-Length: 1280" in data and data.split(b"\r\n\r\n", 1)[1] == flash[0xf4000:0xf4500]
+    fields = b"&mask=255.255.255.0&dns=1.1.1.1&gate=192.168.1.1"
+    ip = b"cfg_ip?IP=192.168.1.47"
+    assert b'Saved.' in get(ip + fields)
+    for bad in (b"256", b"1x", b"1.2", b""):
+        assert b"Settings unchanged" in get(b"cfg_ip?IP=192.168.1.48" + fields[:-1] + bad)
+    assert b'value="192.168.1.47"' in get(b"cfg_ip")
+    assert b'Saved.' in get(b"cfg_ip?IP=0.0.0.0" + fields)
+    for h in hooks:
+        u.hook_del(h)
+    print("HTTP split headers, EOF, backup range and static IP form OK")
+
+web_checks()
+
+# A transient lwIP accept error must leave the same server task listening.
+def listener_checks():
+    hits = []
+    def event(uc, addr, size, name):
+        hits.append(name)
+        if name == "lwip_setsockopt":
+            assert reg() != 0xffffffff
+            return
+        if name == "lwip_bind" and hits.count(name) == 1:
+            uc.reg_write(UC_ARM_REG_R0, 0xffffffff)
+            uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
+        if name == "lwip_accept":
+            if hits.count(name) == 2:
+                uc.reg_write(UC_ARM_REG_PC, 0x18004001)
+            else:
+                wr(error, 113)  # connection aborted
+                uc.reg_write(UC_ARM_REG_R0, 0xffffffff)
+                uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
+    error = run("__errno")
+    hooks = [u.hook_add(UC_HOOK_CODE, event, name, begin=s[name], end=s[name])
+             for name in ("lwip_bind", "lwip_setsockopt", "lwip_accept")]
+    run("tcp_server_thread", 0)
+    assert not stopped and hits.count("lwip_bind") == hits.count("lwip_accept") == 2, hits
+    assert "rtos_create_thread" not in trace and "lwip_close" in trace
+    for h in hooks:
+        u.hook_del(h)
+    run("lwip_close", rd(s["listen_sock"]))
+    wr(s["listen_sock"], 0xffffffff)
+    print("HTTP bind retry and transient accept error OK")
+listener_checks()
+
+assert command(b"SetChannel 4 456") == 0
+assert command(b"SetChannelType 4 Current_div10") == 0
+publish = next(name for name in s if name.startswith('MQTT_PublishMain.isra'))
+for scale, value in [(1, b"45.600000"), (0, b"456")]:
+    assert command(b"SetFlag 33 %d" % scale) == 0
+    run("MQTT_ChannelPublish", 4, 0, stop=[publish])
+    actual = bytes(u.mem_read(reg(1), 32)).split(b"\0")[0]
+    assert stopped == publish and actual == value, actual
+print("MQTT decimal and integer payloads OK")
+
 messages = 1
 run("HAL_WiFi_SetupStatusCallback", s["Main_OnWiFiStatusChange"] | 1)
 u.hook_add(UC_HOOK_CODE, daemon_step, "rda_queue_recv", begin=s["rda_queue_recv"], end=s["rda_queue_recv"])
