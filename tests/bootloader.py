@@ -262,6 +262,9 @@ class Board:
                 result = c
             elif name == "lwip_recv" and incoming:
                 result = min(c, len(incoming))
+                if client and incoming.startswith(b"POST /api/ota "):
+                    # Return a short read in the middle of Content-Length.
+                    result = min(result, incoming.index(b"Content-Length") + 8)
                 uc.mem_write(b, bytes(incoming[:result]))
                 del incoming[:result]
             elif name == "lwip_recv":
