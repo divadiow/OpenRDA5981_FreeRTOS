@@ -367,6 +367,11 @@ class Board:
         if client:
             # The normal Wi-Fi startup initialises lwIP before socket statistics run.
             call("lwip_init")
+            # The real tcpip_init creates this before station callbacks run.
+            u.reg_write(UC_ARM_REG_R0, s["lock_tcpip_core"])
+            u.reg_write(UC_ARM_REG_LR, BASE + APP + 1)
+            self.run(s["sys_mutex_new"] | 1, BASE + APP)
+            assert u.reg_read(UC_ARM_REG_R0) == 0
         call("init_rest")
         if client:
             # Simulate a connected station with a -56 dBm reading.
