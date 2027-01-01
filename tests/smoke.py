@@ -767,10 +767,11 @@ def web_checks():
         assert stopped == "rtos_suspend_thread" and not incoming
         return bytes(outgoing)
     head = b"POST /api/ota HTTP/1.1\r\nHost: 192.168.1.1\r\nContent-Length: 4096\r\n\r\n"
-    for chunk in (1, 40, len(head) - 1, len(head)):
+    # Cover every possible first split, including the Content-Length digits.
+    for chunk in range(1, len(head) + 1):
         request(head)
-    assert uploaded == [4096] * 4, uploaded
-    assert not request(head[:-1]) and len(uploaded) == 4
+    assert uploaded == [4096] * len(head), uploaded
+    assert not request(head[:-1]) and len(uploaded) == len(head)
     chunk = 13
     def get(url):
         return request(b"GET /" + url + b" HTTP/1.1\r\nHost: test\r\n\r\n")
