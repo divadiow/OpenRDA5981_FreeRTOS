@@ -110,31 +110,6 @@ void gpio_dir(gpio_t *obj, PinDirection direction) {
     *obj->reg_dir = gpio_input_dir(index) ^ (direction != PIN_INPUT);
 }
 
-int gpio_powerdown_selector(int index) {
-    /* RDA5981X QFN40 has no GPIO10/11 pads. The vendor UART Wi-Fi
-     * AT+WAKESRC example compresses IO22+ by eight. Only four bits are
-     * available in PWRCTRL, so IO24+ must never wrap onto IO0..3. */
-    if ((index >= 0 && index <= 9) || index == 12 || index == 13)
-        return index;
-    if (index == 22 || index == 23)
-        return index - 8;
-    return -1;
-}
-
-int gpio_is_powerdown_input(int index) {
-    if (gpio_powerdown_selector(index) < 0)
-        return 0;
-
-    /* A peripheral can take the pad after gpio_init(). Check the live mux
-     * and direction without disturbing it. Mirror pin_function/gpio_dir. */
-    PinName pin = PinMap_GPIO[index].pin;
-    uint32_t mux = RDA_PINCFG->IOMUXCTRL[pin >> PORT_SHIFT] >> (3 * (pin & 0xff));
-    uint32_t function = PinMap_GPIO[index].function;
-    if (pin == PB_8 && rda_ccfg_hwver() >= 5)
-        function ^= 1;
-    return (mux & 7) == function && ((RDA_GPIO->DIR >> index) & 1) == gpio_input_dir(index);
-}
-
 /* INTCTRL has separate enable, status and write-one-to-clear fields for
  * two channels sharing one vector. Bit 16 is the independent wake flag. */
 #define GPIO_BOTH(ch)    (1UL << (ch))
