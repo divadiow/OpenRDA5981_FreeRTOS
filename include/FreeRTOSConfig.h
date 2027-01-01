@@ -15,6 +15,8 @@ extern uint32_t SystemCoreClock;
 #define configUSE_MUTEXES				1
 #define configQUEUE_REGISTRY_SIZE		8
 #define configCHECK_FOR_STACK_OVERFLOW	2
+/* Keep errno and newlib decimal conversion caches local to each task. */
+#define configUSE_NEWLIB_REENTRANT 1
 #define configUSE_RECURSIVE_MUTEXES		1
 #define configSUPPORT_HEAP_REALLOC      1
 #define configUSE_MALLOC_FAILED_HOOK	1

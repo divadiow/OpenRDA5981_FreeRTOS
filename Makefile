@@ -99,7 +99,7 @@ SRC_CPP =
 SRC_S = startup/startup_rda5981x.S
 TARGET = $(BIN_DIR)/app.elf
 
-CFLAGS = -Os -mcpu=cortex-m4 -mthumb -mthumb-interwork \
+CFLAGS = -specs=nano.specs -Os -mcpu=cortex-m4 -mthumb -mthumb-interwork \
   -mlittle-endian -mfpu=fpv4-sp-d16 -mfloat-abi=softfp \
   -fno-lto -ffunction-sections -fdata-sections -MMD -MP \
   -DTARGET_UNO_91H -DRDA5981x -DRDA5991H_HW_VER=4 \
@@ -114,7 +114,7 @@ CFLAGS = -Os -mcpu=cortex-m4 -mthumb -mthumb-interwork \
 
 CPPFLAGS = $(CFLAGS)
 
-LDFLAGS = -Wl,--wrap=printf -Wl,--wrap=puts \
+LDFLAGS = -u _printf_float -Wl,--wrap=printf -Wl,--wrap=puts \
   -Wl,--wrap=calloc -Wl,--wrap=malloc -Wl,--wrap=free -Wl,--wrap=realloc \
   -Trda5981x.ld -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 \
   -mfloat-abi=softfp -specs=nano.specs -specs=nosys.specs \
