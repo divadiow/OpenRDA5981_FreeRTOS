@@ -861,6 +861,25 @@ def web_checks():
         assert run("PIN_GetPinChannel2ForPinIndex", 3) == 9
     assert command(b"SetPinChannel IO3 0x03 0") == 0
     assert run("PIN_GetPinChannelForPinIndex", 3) == 3
+    # Normal OBK aliases and expressions work, and a bad second channel
+    # must not partly reconfigure the pin or silently select IO0.
+    assert command(b"SetChannel 5 4") == 0
+    assert command(b"SetPinChannel B3 $CH5+2 3*7") == 0
+    for bad in (b"3 2+foo", b"3 1%0", b"3 1%(1/2)", b"3 1/0", b"3 64",
+                b"3 !(1%0)", b"3 0x1junk", b"$bogus 7", b"$CHmissing 7"):
+        assert command(b"SetPinChannel " + bad) == 4, bad
+        assert run("PIN_GetPinChannelForPinIndex", 3) == 6
+        assert run("PIN_GetPinChannel2ForPinIndex", 3) == 21
+    for bad in (b"$CHmissing", b"$bogus", b"0x1junk"):
+        assert command(b"SetPinRole " + bad + b" Rel") == 4, bad
+    assert run("PIN_GetPinRoleForPinIndex", 0) == 0
+    assert run("PIN_GetPinChannelForPinIndex", 0) == before
+    assert command(b"SetChannel 5 16777217") == 0
+    assert run("CHANNEL_Get", 5) == 16777217
+    assert command(b"SetChannel 4 $CH5") == 0
+    assert run("CHANNEL_Get", 4) == 16777217
+    assert command(b"SetChannel 4 456") == 0
+    assert command(b"SetChannel 5 0") == 0
     assert command(b"SetPinChannel IO3 0") == 0
     # No edge may hit channel zero while the new counter is being armed.
     chunk = 1024
@@ -1025,13 +1044,16 @@ for i in range(10):
 assert command(b"PowerSave 1") == 5 and not flag("g_powersave")
 
 # These pads only offer PWL/LPG. ADC and unroutable counters are unavailable.
-for bad in (b"1 PWM", b"26 PWM_n", b"2 PWM_ScriptOnly", b"3 ADC", b"14 Counter_r", b"21 Counter_f"):
+for bad in (b"1 PWM", b"26 PWM_n", b"2 PWM_ScriptOnly", b"3 ADC", b"14 Counter_r", b"21 Counter_f",
+            b"3 DoorSnsrWSleep", b"3 DoorSnsrWSleep_nPup", b"3 DoorSnsrWSleep_pd"):
     assert command(b"SetPinRole " + bad) == 4, bad
 for pin in (1, 2, 26):
     assert not run("HAL_PIN_CanThisPinBePWM", pin)
 initial_hz = rd(s["g_pwmFrequency"])
 for bad in (b"0", b"-1", b"1000001", b"abc"):
     assert command(b"PWMFrequency " + bad) == 4 and rd(s["g_pwmFrequency"]) == initial_hz
+for literal, hz in ((b"0x1f4", 500), (b'"600"', 600), (str(initial_hz).encode(), initial_hz)):
+    assert command(b"PWMFrequency " + literal) == 0 and rd(s["g_pwmFrequency"]) == hz
 for pin, peer in ((0, 24), (8, 22), (25, 27)):
     assert command(b"SetPinRole %d PWM" % pin) == 0
     assert command(b"SetPinRole %d PWM_n" % peer) == 4
