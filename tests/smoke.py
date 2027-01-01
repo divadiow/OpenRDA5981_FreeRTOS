@@ -50,9 +50,10 @@ def hook(u, a, n, d):
             u.reg_write(UC_ARM_REG_PC, u.reg_read(UC_ARM_REG_LR))
         elif name in ("rda5981_read_flash", "rda5981_write_flash", "rda5981_erase_flash"):
             addr, ptr, length = reg(), reg(1), reg(2)
-            assert 0xf4000 <= addr < 0xfe000
+            if name != "rda5981_read_flash":
+                assert 0xf4000 <= addr < 0xfe000
             if name == "rda5981_read_flash":
-                assert addr + length <= 0xfe000
+                assert addr >= 4096 and addr + length <= len(flash)
                 u.mem_write(ptr, bytes(flash[addr:addr+length]))
             elif name == "rda5981_write_flash":
                 assert length == 256 and addr % 256 == 0 and ptr % 4 == 0
@@ -83,6 +84,7 @@ def start(trace_code=True):
     u = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
     u.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_M4)
     for addr, sz in [
+        (0x17fff000, 0x1000),  # SPI controller, no response unless modelled
         (0x18004000, 0x100000),
         (0x100000, 0x20000),
         (0x180000, 0x18000),
@@ -127,6 +129,37 @@ def run(fn, *args, stop=(), irq=0):
     return reg()
 
 
+
+def probe_flash(jedec, second=None, stuck=False, wip=False):
+    spi = 0x17fff000
+    fifo = []
+    ids = iter((jedec, jedec if second is None else second))
+    def access(uc, kind, addr, size, value, data):
+        assert size == 4 and uc.reg_read(UC_ARM_REG_PRIMASK)
+        assert 0x100000 <= uc.reg_read(UC_ARM_REG_PC) < 0x120000
+        if kind == UC_MEM_WRITE and addr == spi:
+            assert value in (5, 0x9f) and rd(spi + 4) == 0x300
+            fifo[:] = [int(wip)] if value == 5 else next(ids).to_bytes(3, "big")
+        if kind == UC_MEM_READ and addr == spi + 16:
+            wr(addr, fifo.pop(0) if fifo else 0)
+    wr(spi + 4, 0x10000)
+    wr(spi + 12, int(stuck))
+    saved = u.reg_read(UC_ARM_REG_PRIMASK)
+    h = u.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, access, begin=spi, end=spi + 16)
+    run("rda5981_detect_flash_size")
+    u.hook_del(h)
+    assert u.reg_read(UC_ARM_REG_PRIMASK) == saved and rd(spi + 4) == 0x10000
+    return run("HAL_RDA5981_FlashLength")
+
+start()
+for code in (0x14, 0x15, 0x16, 0x34, 0x35, 0x36):
+    assert probe_flash(0xc84000 | code) == 1 << (code & 31)
+for invalid in (0, 0xffffff, 0x004016, 0xff4015, 0xc80016, 0xc84013, 0xc84017, 0xc84037):
+    assert probe_flash(invalid) == 0x100000
+assert probe_flash(0xc84016, 0xc84015) == 0x100000
+assert probe_flash(0xc84016, stuck=True) == 0x100000
+assert probe_flash(0xc84016, wip=True) == 0x100000
+print("JEDEC IDs, bounded timeouts, mismatched reads and 1 MiB fallback OK")
 
 start()
 base = s["__IramLeft"]
@@ -788,6 +821,17 @@ def web_checks():
     def post(path, body):
         return request(b"POST /api/" + path + b" HTTP/1.1\r\nHost: test\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
     import json
+    for code in (0x16, 0x15, 0x14):
+        capacity = probe_flash(0xef4000 | code)
+        assert json.loads(get(b"api/info").split(b"\r\n\r\n", 1)[1])["flash_size_bytes"] == capacity
+        original = len(flash)
+        flash.extend(bytes(capacity - original))
+        flash[capacity - 4:capacity] = b"TAIL"
+        assert get(b"api/flash/%x-4" % (capacity - 4)).endswith(b"TAIL")
+        assert get(b"api/flash/%x-5" % (capacity - 4)).startswith(b"HTTP/1.1 400")
+        assert get(b"api/flash/%x-1" % (capacity + 4096)).startswith(b"HTTP/1.1 400")
+        assert run("HAL_FlashEraseSector", capacity - 4096) == 0xffffffff
+        del flash[original:]
     reply = post(b"cmnd", b"SetChannel 4 456")
     assert "res" in json.loads(reply.split(b"\r\n\r\n", 1)[1])
     before = run("PIN_GetPinChannelForPinIndex", 0)

@@ -109,7 +109,10 @@ class Board:
 
     @staticmethod
     def read_reg(u, offset, size, regs):
-        return regs.get(offset, 0)
+        value = regs.get(offset, 0)
+        if isinstance(value, list):
+            return value.pop(0) if value else 0
+        return value
 
     def tx(self, u, offset, size, value, data):
         if offset == 0 and not self.uart_regs.get(0x0C, 0) & 0x80:
@@ -129,6 +132,10 @@ class Board:
             return
         assert size == 4
         offset, cmd = divmod(value, 256)
+        if cmd == 0x9f:
+            assert self.spi_regs[4] == 3 << 8 and not self.wel
+            self.spi_regs[16] = [0xc8, 0x40, len(self.initial).bit_length() - 1]
+            return
         if cmd == 6:
             self.wel = True
             return
@@ -489,6 +496,34 @@ def check_persistence(rom, alt):
         u.reg_write(UC_ARM_REG_LR, BASE + APP + 1)
         board.run(s[name] | 1, s[stop] if stop else BASE + APP)
         return u.reg_read(UC_ARM_REG_R0)
+
+    # Execute the real ROM read routine at the top of each device. The
+    # system sector remains in the first MiB, even on the larger parts.
+    for capacity in (0x100000, 0x200000, 0x400000):
+        image = flash + bytearray(capacity - len(flash))
+        image[-12:] = b"end-of-flash"
+        test = start(image)
+        assert call(test, "HAL_RDA5981_FlashLength") == capacity
+        buf = arg + 257  # deliberately misaligned destination
+        def read_at(name, addr, length):
+            test.cpu.reg_write(UC_ARM_REG_R0 + 1, buf)
+            test.cpu.reg_write(UC_ARM_REG_R0 + 2, length)
+            return call(test, name, addr)
+        for n in range(1, 13):
+            for offset in (capacity - n, BASE + capacity - n):
+                assert read_at("rda5981_read_flash", offset, n) == 0
+                assert test.cpu.mem_read(buf, n) == image[-n:]
+        for offset in (0xff000, BASE + 0xff000):
+            assert read_at("rda5981_read_flash", offset, 8) == 0
+            assert test.cpu.mem_read(buf, 8) == flash[0xff000:0xff008]
+        for offset, n in ((0, 1), (capacity - 2, 3), (capacity + BOOT, 4),
+                          (BASE + capacity + BOOT, 4), (0xff000, 0xffffffff)):
+            assert read_at("rda5981_read_flash", offset, n) == 0xffffffff
+            assert read_at("rda5981_write_flash", offset, n) == 0xffffffff
+            test.cpu.reg_write(UC_ARM_REG_R0 + 1, n)
+            assert call(test, "rda5981_erase_flash", offset) == 0xffffffff
+        assert not test.events
+    print("ROM reads at 1/2/4 MiB, fixed system sector and alias rejection OK")
 
     def reload(image):
         cold = start(image)
