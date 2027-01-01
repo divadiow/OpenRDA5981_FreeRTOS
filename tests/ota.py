@@ -18,7 +18,11 @@ def check_ota(cpu, symbols, filename, raw):
     assert len(image) <= MAX_IMAGE <= END - START and len(raw) <= START - 0x4000
     assert int(version.rstrip(b'\0')) == zlib.crc32(raw) ^ 0xffffffff
     assert crc == zlib.crc32(image[36:]) ^ 0xffffffff
-    assert lzma.decompress(image[36:], format=lzma.FORMAT_ALONE) == raw
+    # A host decoder accepts an unknown length, the device loader does not.
+    assert struct.unpack_from("<BIQ", image, 36) == (0x5D, 512 * 1024, len(raw))
+    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE)
+    assert decoder.decompress(image[36:]) == raw
+    assert decoder.eof and not decoder.unused_data
     flash = bytearray(END - START)
     status = cursor = 0
     writes = []
