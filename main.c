@@ -7,6 +7,7 @@
 #include "trng_api.h"
 #include "rda59xx_daemon.h"
 #include "rda5981_sys_data.h"
+#include "rda_flash.h"
 
 void Main_Init(void);
 void Main_OnEverySecond(void);
@@ -35,6 +36,7 @@ void entry_main(void)
     rda_soc_init();
     vPortInitialiseBlocks();
     NVIC_SetPriorityGrouping(0);
+    rda5981_detect_flash_size();
     if (rda5981_flash_read_mac_addr(macaddr) || (macaddr[0] & 1) ||
         !memcmp(macaddr, (uint8_t[6]){0}, 6)) {
         /* No factory MAC. Use a temporary local unicast address for

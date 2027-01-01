@@ -100,6 +100,7 @@ SECTIONS
         __data_start__ = .;
         *(vtable)
         *(.data*)
+        *(.ramfunc*)  /* SPI commands cannot rely on flash instruction fetches. */
 
         . = ALIGN(4);
         /* preinit data */

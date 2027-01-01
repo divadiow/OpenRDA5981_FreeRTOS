@@ -26,6 +26,8 @@
 
 #define FLASH_CTL_REG_BASE 0x17fff000
 #define FLASH_CTL_TX_CMD_ADDR_REG (FLASH_CTL_REG_BASE + 0x00)
+#define RDA_FLASH_BASE 0x18000000U
+#define RDA_FLASH_DEFAULT_SIZE 0x100000U
 #define CMD_64KB_BLOCK_ERASE (0x000000d8UL)
 #define WRITE_REG32(REG, VAL)    ((*(volatile unsigned int*)(REG)) = (unsigned int)(VAL))
 
@@ -163,6 +165,9 @@ static inline void SPI_FLASH_READ_DATA_FOR_MBED(void *addr, void *buf, r_u32 len
     ((void(*)(void *, void *, r_u32))func)(buf, addr, len);
 }
 
+void rda5981_detect_flash_size(void);
+r_u32 rda5981_get_flash_size(void);
+int rda5981_set_flash_size(r_u32 size);
 int rda5981_read_flash(r_u32 addr, char *buf, r_u32 len);
 int rda5981_erase_flash(r_u32 addr, r_u32 len);
 int rda5981_write_flash(r_u32 addr, char *buf, r_u32 len);

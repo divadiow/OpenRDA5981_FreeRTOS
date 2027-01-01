@@ -3,7 +3,59 @@
 #include "FreeRTOS.h"
 #include "critical.h"
 
-r_u32 flash_size = 0x100000;
+r_u32 flash_size = RDA_FLASH_DEFAULT_SIZE;
+
+r_u32 rda5981_get_flash_size(void)
+{
+    return flash_size;
+}
+
+// Read-only command sequence used by the RDA5981 serial flasher.
+// Run it from SRAM, including the bounded waits, with interrupts masked.
+static inline __attribute__((always_inline)) int spi_ready(volatile r_u32 *spi)
+{
+    for (unsigned i = 0; i < 4096; i++)
+        if (!(spi[3] & 1U)) return 1;
+    return 0;
+}
+
+static __attribute__((section(".ramfunc"), noinline)) r_u32 read_jedec_id(void)
+{
+    volatile r_u32 *spi = (volatile r_u32 *)FLASH_CTL_REG_BASE;
+    if (!spi_ready(spi)) return 0;
+    r_u32 saved = spi[1], id = 0;
+    spi[1] = 3U << 8;
+    for (unsigned i = 0; i < 3; i++) (void)spi[4]; // drain stale RX bytes
+    for (unsigned i = 0; i < 32; i++) {
+        spi[0] = 0x05; // read status, wait for WIP to clear
+        if (!spi_ready(spi)) break;
+        if (spi[4] & 1U) continue;
+        spi[0] = 0x9f;
+        if (!spi_ready(spi)) break;
+        for (unsigned j = 0; j < 3; j++)
+            id = (id << 8) | (spi[4] & 0xffU);
+        break;
+    }
+    spi[1] = saved;
+    return id;
+}
+
+void rda5981_detect_flash_size(void)
+{
+    core_util_critical_section_enter();
+    r_u32 id = read_jedec_id();
+    r_u32 check = id ? read_jedec_id() : 0;
+    core_util_critical_section_exit();
+
+    unsigned mid = id >> 16, type = (id >> 8) & 0xff, code = id & 0xff;
+    // The flasher also accepts 0x34..0x36 for the same three capacities.
+    if (code >= 0x34 && code <= 0x36) code -= 0x20;
+    int valid = id == check && mid && mid != 0xff && mid != 0x7f &&
+        type && type != 0xff && code >= 0x14 && code <= 0x16;
+    rda5981_set_flash_size(valid ? 1U << code : RDA_FLASH_DEFAULT_SIZE);
+    printf("RDA5981 flash ID %06x, %u KiB%s\r\n", id, flash_size >> 10,
+           valid ? "" : " (unverified, using default)");
+}
 
 int rda5981_read_flash(r_u32 addr, char *buf, r_u32 len)
 {
