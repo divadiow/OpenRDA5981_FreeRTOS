@@ -920,6 +920,13 @@ for bad in (b"1 PWM", b"26 PWM_n", b"2 PWM_ScriptOnly", b"3 ADC", b"3 Counter_r"
     assert command(b"SetPinRole " + bad) == 4, bad
 for pin in (1, 2, 26):
     assert not run("HAL_PIN_CanThisPinBePWM", pin)
+initial_hz = rd(s["g_pwmFrequency"])
+for bad in (b"0", b"-1", b"1000001", b"abc"):
+    assert command(b"PWMFrequency " + bad) == 4 and rd(s["g_pwmFrequency"]) == initial_hz
+for pin, peer in ((0, 24), (8, 22), (25, 27)):
+    assert command(b"SetPinRole %d PWM" % pin) == 0
+    assert command(b"SetPinRole %d PWM_n" % peer) == 4
+    assert command(b"SetPinRole %d None" % pin) == 0
 for pin in (0, 8):
     assert command(b"SetPinRole %d PWM" % pin) == 0
     run("HAL_PIN_PWM_Update", pin, 0x42480000)  # 50%
