@@ -26,7 +26,6 @@
 
 #define FLASH_CTL_REG_BASE 0x17fff000
 #define FLASH_CTL_TX_CMD_ADDR_REG (FLASH_CTL_REG_BASE + 0x00)
-#define RDA_FLASH_BASE 0x18000000U
 #define RDA_FLASH_DEFAULT_SIZE 0x100000U
 #define CMD_64KB_BLOCK_ERASE (0x000000d8UL)
 #define WRITE_REG32(REG, VAL)    ((*(volatile unsigned int*)(REG)) = (unsigned int)(VAL))

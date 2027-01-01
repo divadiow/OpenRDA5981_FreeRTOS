@@ -1,3 +1,4 @@
+#include "rda5981.h"
 #include "rda_def.h"
 #include "rda_flash.h"
 #include "FreeRTOS.h"
@@ -61,8 +62,8 @@ void rda5981_detect_flash_size(void)
 // wrap an out-of-range request into the bootloader or another partition.
 static int flash_offset(r_u32 *addr, r_u32 len)
 {
-    if (*addr >= RDA_FLASH_BASE) *addr -= RDA_FLASH_BASE;
-    return *addr >= RDA5991H_PARTITION_TABLE_END_ADDR - RDA_FLASH_BASE &&
+    if (*addr >= RDA_ICACHE_BASE) *addr -= RDA_ICACHE_BASE;
+    return *addr >= RDA5991H_PARTITION_TABLE_END_ADDR - RDA_ICACHE_BASE &&
            *addr < flash_size && len <= flash_size - *addr;
 }
 
