@@ -987,8 +987,13 @@ assert run("HAL_RDA5981_TryLockOTA") == 1
 run("Main_OnEverySecond", stop=["HAL_RebootModule"])
 assert not stopped and rd(s["g_reset"]) == 1 and "HAL_Run_WDT" in trace
 run("HAL_RDA5981_UnlockOTA")
+run("CFG_MarkAsDirty")
+fail_write = True
 run("Main_OnEverySecond", stop=["HAL_RebootModule"])
-assert stopped == "HAL_RebootModule" and flag("otaBusy")
+assert not stopped and rd(s["g_cfg_pendingChanges"]) and not flag("otaBusy")
+fail_write = False
+run("Main_OnEverySecond", stop=["HAL_RebootModule"])
+assert stopped == "HAL_RebootModule" and flag("otaBusy") and not rd(s["g_cfg_pendingChanges"])
 run("HAL_RDA5981_UnlockOTA")
 run("RESET_ScheduleModuleReset", 0)
 
@@ -999,6 +1004,14 @@ for second in range(1, 6):
     run("Main_OnEverySecond", stop=["HAL_RDA5981_DeepSleep", "HAL_RebootModule"])
     assert not stopped and not flag("g_bBootMarkedOK") and not flag("otaBusy")
     assert rd(s["g_reset"]) == 1 and "HAL_Run_WDT" in trace
+
+# A failed boot marker must not permit an immediate return to sleep.
+fail_write = True
+wr(s["xTickCount"], 6000)
+run("Main_OnEverySecond", stop=["HAL_RDA5981_DeepSleep", "HAL_RebootModule"])
+assert not stopped and not flag("g_bBootMarkedOK") and not flag("otaBusy")
+assert "HAL_RDA5981_MarkBootComplete" in trace and rd(s["g_reset"]) == 1
+fail_write = False
 
 # Model a task requesting restart during the final save.
 def late_restart(uc, addr, size, data):
@@ -1011,7 +1024,7 @@ hook_restart = u.hook_add(UC_HOOK_CODE, late_restart, begin=save_fn, end=save_fn
 wr(s["xTickCount"], 6000)
 run("Main_OnEverySecond", stop=["HAL_RDA5981_DeepSleep", "HAL_RebootModule"])
 u.hook_del(hook_restart)
-assert not stopped and flag("g_bBootMarkedOK") and "HAL_FlashVars_SaveBootComplete" in trace
+assert not stopped and flag("g_bBootMarkedOK") and "HAL_RDA5981_MarkBootComplete" in trace
 assert rd(s["g_reset"]) == 3 and rd(s["rdaWakePin"]) == 0xffffffff and not flag("otaBusy")
 run("RESET_ScheduleModuleReset", 0)
 print("Boot success before sleep, restart override and OTA exclusion OK")

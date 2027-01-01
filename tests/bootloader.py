@@ -527,7 +527,7 @@ def check_persistence(rom, alt):
 
     call(board, "HAL_FlashVars_IncreaseBootCount")
     board.drop = True
-    call(board, "HAL_FlashVars_SaveBootComplete")
+    call(board, "HAL_RDA5981_MarkBootComplete")
     assert not board.drop
     cold = start(board.flash())
     call(cold, "HAL_FlashVars_IncreaseBootCount")
@@ -556,6 +556,9 @@ def check_persistence(rom, alt):
     board.initial = board.flash()
     board.low, board.high = 0xFF000, 0x100000
     mac = bytes.fromhex("024455667788")
+    assert call(board, "HAL_RDA5981_TryLockOTA") == 1
+    assert call(board, "WiFI_SetMacAddress", mac) == 0
+    call(board, "HAL_RDA5981_UnlockOTA")
     board.drop = True
     assert call(board, "WiFI_SetMacAddress", mac) == 1 and not board.drop
     flash[0xFF00C:0xFF012] = mac
