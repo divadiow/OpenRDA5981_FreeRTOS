@@ -15,8 +15,10 @@ def pack_image(raw):
     filters = [{"id": lzma.FILTER_LZMA1, "preset": 6, "dict_size": 512 * 1024}]
     payload = bytearray(lzma.compress(raw, format=lzma.FORMAT_ALONE, filters=filters))
     struct.pack_into("<Q", payload, 5, len(raw))
-    if len(payload) > 0x5D000:
-        raise ValueError("Compressed payload exceeds the Ali bootloader limit")
+    # The loader accepts 0x5D000 payload bytes, but the existing Mbed
+    # uploader can overwrite LittleFS at 0xE0000 if the whole file is larger.
+    if len(payload) + 36 > 0xE0000 - 0x95000:
+        raise ValueError("OTA image would overlap the RDA5981 LittleFS partition")
 
     version = str(zlib.crc32(raw) ^ 0xFFFFFFFF).encode("ascii")
     header = struct.pack("<HBB24sII", 0xAEAE, 0, 0, version,

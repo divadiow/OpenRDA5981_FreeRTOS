@@ -7,8 +7,8 @@ import zlib
 from unicorn import UC_HOOK_CODE
 from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_SP
 
-START, END = 0x95000, 0xF4000
-MAX_IMAGE = 36 + 0x5D000  # Ali bootloader checks compressed size excluding the header
+START, END = 0x95000, 0xE0000
+MAX_IMAGE = END - START  # Including the header, before the largest LittleFS volume
 
 
 def check_ota(cpu, symbols, filename, raw):
@@ -94,6 +94,10 @@ def check_ota(cpu, symbols, filename, raw):
     struct.pack_into("<II", oversized, 28, zlib.crc32(oversized[36:]) ^ 0xffffffff, len(oversized)-36)
     upload(bytes(oversized), 400)
     assert not writes
+    boundary = oversized[:-1]
+    struct.pack_into("<II", boundary, 28, zlib.crc32(boundary[36:]) ^ 0xffffffff, len(boundary)-36)
+    upload(bytes(boundary), None)
+    assert len(flash) == MAX_IMAGE
     upload(b'XX' + image[2:], 400)
     assert not writes
     upload(image[:4123], 400, declared=len(image))

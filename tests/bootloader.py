@@ -547,6 +547,26 @@ def check_persistence(rom, alt):
         assert not test.events
     print("ROM reads at 1/2/4 MiB, fixed system sector and alias rejection OK")
 
+    # A new filesystem must remain inside the legacy partition. A cold
+    # mount must leave both filesystem and configuration flash untouched.
+    for size in (0x4000, 0x8000, 0x14000):
+        volume = start(flash)
+        call(volume, "CFG_InitAndLoad")
+        call(volume, "CFG_SetLFS_Size", size)
+        volume.initial = volume.flash()
+        volume.low, volume.high = ENV - size, ENV
+        volume.events.clear()
+        call(volume, "init_lfs", 1)
+        assert call(volume, "lfs_present") and volume.events
+        cold = start(volume.flash())
+        call(cold, "CFG_InitAndLoad")
+        call(cold, "CFG_SetLFS_Size", size)
+        cold.events.clear()
+        call(cold, "init_lfs", 0)
+        assert call(cold, "lfs_present") and not cold.events
+        assert int.from_bytes(cold.cpu.mem_read(s["LFS_Start"], 4), "little") == ENV - size
+    print("LittleFS format and cold mount at 16, 32 and 80 KiB OK")
+
     def reload(image):
         cold = start(image)
         call(cold, "CFG_InitAndLoad")
@@ -732,14 +752,19 @@ def main():
     # EasyFlash starts erased and is populated by the previous firmware.
     flash = bytearray(bytes(range(256)) * 4096)
     flash[BOOT:0xFE000] = b"\xff" * (0xFE000 - BOOT)
+    # Guard the full 80 KiB legacy LittleFS range on both sides of the upgrade.
+    files = bytes(range(256)) * ((ENV - 0xE0000) // 256)
+    flash[0xE0000:ENV] = files
     flash[BOOT : BOOT + len(previous.serial)] = previous.serial
     board = Board(rom, bytes(flash))
     board.boot(previous)
     cfg = None
     for source, target in [(previous, current), (current, previous)]:
         staged, cfg = board.application(source, target.image, cfg)
+        assert staged[0xE0000:ENV] == files
         loader = Board(rom, staged)
         installed = loader.boot(target, install=True)
+        assert installed[0xE0000:ENV] == files
         if args.extended:
             print("Interrupted upload and bad compressed CRC must keep", source.name)
             Board(rom, board.snapshots[OTA + 0x4000]).boot(source)
