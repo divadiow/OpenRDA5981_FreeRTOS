@@ -988,6 +988,12 @@ for _ in range(2):
 assert not rd(s["rdaSleepSeconds"]) and not rd(s["g_reset"])
 u.mem_write(s["otaBusy"], b"\0")
 
+def config_lock(held):
+    # FreeRTOS Queue_t starts with two pointers then u.xSemaphore.
+    mutex = rd(s["ef_mutex"])
+    assert mutex and rd(mutex + 8) == (rd(s["pxCurrentTCB"]) if held else 0)
+    assert rd(mutex + 12) == int(held)
+
 # A pending reboot must wait for the same lock used during upload.
 run("RESET_ScheduleModuleReset", 1)
 assert run("HAL_RDA5981_TryLockOTA") == 1
@@ -998,9 +1004,13 @@ run("CFG_MarkAsDirty")
 fail_write = True
 run("Main_OnEverySecond", stop=["HAL_RebootModule"])
 assert not stopped and rd(s["g_cfg_pendingChanges"]) and not flag("otaBusy")
+config_lock(False)
 fail_write = False
 run("Main_OnEverySecond", stop=["HAL_RebootModule"])
 assert stopped == "HAL_RebootModule" and flag("otaBusy") and not rd(s["g_cfg_pendingChanges"])
+config_lock(True)
+run("HAL_RDA5981_UnlockConfig")
+config_lock(False)
 run("HAL_RDA5981_UnlockOTA")
 run("RESET_ScheduleModuleReset", 0)
 
@@ -1033,6 +1043,7 @@ run("Main_OnEverySecond", stop=["HAL_RDA5981_DeepSleep", "HAL_RebootModule"])
 u.hook_del(hook_restart)
 assert not stopped and flag("g_bBootMarkedOK") and "HAL_RDA5981_MarkBootComplete" in trace
 assert rd(s["g_reset"]) == 3 and rd(s["rdaWakePin"]) == 0xffffffff and not flag("otaBusy")
+config_lock(False)
 run("RESET_ScheduleModuleReset", 0)
 print("Boot success before sleep, restart override and OTA exclusion OK")
 
@@ -1092,9 +1103,12 @@ for pin, seconds, level, edge in [(0, 0, 1, 2), (3, 5, 0, 2), (22, 0, 0, 1), (22
     assert not seconds or rd(0x40000020) == seconds * 100
     assert rd(0x4000004c) == 0x18001004 and not rd(0x4000000c) & 0x200
     # Resume the test CPU from the simulated terminal power-down.
+    config_lock(True)
     wr(s["uxCriticalNesting"], 0)
     u.reg_write(UC_ARM_REG_BASEPRI, 0)
     u.reg_write(UC_ARM_REG_PRIMASK, 0)
+    run("HAL_RDA5981_UnlockConfig")
+    config_lock(False)
     u.mem_write(s["otaBusy"], b"\0")
     run("RESET_ScheduleModuleReset", 0)
 u.hook_del(motion)

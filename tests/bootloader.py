@@ -482,8 +482,9 @@ def check_persistence(rom, alt):
 
     def call(board, name, value=b"", stop=None):
         u = board.cpu
-        u.mem_write(arg, value + b"\0")
-        u.reg_write(UC_ARM_REG_R0, arg)
+        if isinstance(value, bytes):
+            u.mem_write(arg, value + b"\0")
+        u.reg_write(UC_ARM_REG_R0, arg if isinstance(value, bytes) else value)
         u.reg_write(UC_ARM_REG_SP, arg + (0x2000 if value else 0x4000))
         u.reg_write(UC_ARM_REG_LR, BASE + APP + 1)
         board.run(s[name] | 1, s[stop] if stop else BASE + APP)
@@ -552,6 +553,26 @@ def check_persistence(rom, alt):
         assert call(cold, "ef_get_env_blob", b"OBK_FV") == 64
         assert cold.cpu.mem_read(buf, 64) == struct.pack("<H", 13) + mbed[2:]
     print("Mbed and early ALT retained variables reload in the 64-byte OBK_FV format")
+
+    # Simulate EasyFlash mutex allocation failing until after early boot.
+    for channel_first in (False, True):
+        cold = start(board.flash())
+        def no_mutex(cpu, *args):
+            cpu.reg_write(UC_ARM_REG_R0, 0)
+            cpu.reg_write(UC_ARM_REG_PC, cpu.reg_read(UC_ARM_REG_LR))
+        address = s["xQueueCreateMutex"]
+        hook = cold.cpu.hook_add(UC_HOOK_CODE, no_mutex, begin=address, end=address)
+        call(cold, "HAL_FlashVars_IncreaseBootCount")
+        assert not call(cold, "HAL_RDA5981_MarkBootComplete")
+        cold.cpu.hook_del(hook)
+        cold.cpu.ctl_flush_tb()
+        if channel_first:
+            call(cold, "CFG_InitAndLoad")
+            call(cold, "HAL_FlashVars_GetChannelValue", 0)
+            assert call(cold, "HAL_FlashVars_GetBootFailures") == 2
+        assert call(cold, "HAL_RDA5981_MarkBootComplete") == 1
+        assert cold.cpu.mem_read(s["flash_vars"], 64) == struct.pack("<HH", 13, 13) + mbed[4:]
+    print("Late EasyFlash init recovers the boot count exactly once")
 
     board.initial = board.flash()
     board.low, board.high = 0xFF000, 0x100000
