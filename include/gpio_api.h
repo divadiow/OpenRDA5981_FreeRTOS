@@ -60,7 +60,8 @@ static const uint16_t gpio_map[GPIO_NUM] = {
 typedef enum {
     IRQ_NONE,
     IRQ_RISE,
-    IRQ_FALL
+    IRQ_FALL,
+    IRQ_BOTH = IRQ_RISE | IRQ_FALL
 } gpio_irq_event;
 
 typedef enum {
@@ -171,26 +172,24 @@ void gpio_init_out_ex(gpio_t* gpio, PinName pin, int value);
  */
 void gpio_init_inout(gpio_t* gpio, PinName pin, PinDirection direction, PinMode mode, int value);
 
-/** Init the pin to support irq
- *
- * @param obj       The GPIO object
- * @param handler   irq callback handler
- * @param arg       argument of irq callback handler
+/** Awake GPIO interrupt selector for a logical IO number, or -1 if unavailable. */
+int gpio_irq_selector(int index);
+
+/** Reserve one of the two channels for an initialized input. Reinitializing
+ * the same object replaces its callback and disables both triggers. Keep
+ * the object alive until gpio_irq_free(). The handler is void (*)(void *)
+ * and receives arg in interrupt context. Zero is a valid argument.
+ * @return 0 on success, -1 for an invalid pin/handler or unavailable channel.
  */
 int gpio_irq_init(gpio_t *obj, uint32_t handler, uint32_t arg);
 
-/** Enables or disable an interrupt trigger and set trigger type
- *
- * @param obj       The GPIO object
- * @param event     trigger type
- * @param enable    Enables or disable an interrupt trigger
+/** Enable or disable IRQ_RISE, IRQ_FALL, or both in one call with IRQ_BOTH.
+ * Enabling both edges uses one channel. A single-edge change leaves the
+ * other edge unchanged.
  */
 void gpio_irq_set(gpio_t *obj, gpio_irq_event event, uint32_t enable);
 
-/** Disables an interrupt trigger for an input GPIO pin
- *
- * @param obj       The GPIO object
- */
+/** Disarm, acknowledge and release this object's channel, if any. */
 void gpio_irq_free(gpio_t *obj);
 
 /** Enable gpio interrupt trigger

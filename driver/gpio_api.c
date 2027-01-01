@@ -20,21 +20,6 @@
 #include "rda_ccfg_api.h"
 #include "stddef.h"
 
-#define NONE                    (uint32_t)NC
-#define GPIO_INT_CTRL_REG       (RDA_GPIO->INTCTRL)
-#define GPIO_INT_SEL_REG        (RDA_GPIO->INTSEL)
-#define GPIO_DATA_IN_REG        (RDA_GPIO->DIN)
-
-#if defined(GPIO_IRQ_DEBUG)
-static uint32_t exception_cntr;
-#endif /* GPIO_IRQ_DEBUG */
-
-static uint32_t channel_ids[CHANNEL_NUM] = {0};
-static uint32_t channel_arg[CHANNEL_NUM] = {0};
-static uint32_t channel_pinidxs[CHANNEL_NUM] = {0};
-static uint8_t  channel_bothedge_flag[CHANNEL_NUM] = {0};
-static gpio_irq_handler irq_handler[CHANNEL_NUM] = {NULL};
-
 static const PinMap PinMap_GPIO[] = {
     {PB_0, (GPIO_0 |  0), 0},
     {PB_1, (GPIO_0 |  1), 0},
@@ -150,155 +135,170 @@ int gpio_is_powerdown_input(int index) {
     return (mux & 7) == function && ((RDA_GPIO->DIR >> index) & 1) == gpio_input_dir(index);
 }
 
-static GPIO_IRQ_IDX_T gpio_irq_ava_chidx(void)
-{
-    GPIO_IRQ_IDX_T ret;
-    for(ret = GPIO_IRQ_CH0; ret < CHANNEL_NUM; ret++) {
-        if(0 == channel_ids[ret])
-            break;
-    }
-    return ret;
-}
+/* INTCTRL has separate enable, status and write-one-to-clear fields for
+ * two channels sharing one vector. Bit 16 is the independent wake flag. */
+#define GPIO_BOTH(ch)    (1UL << (ch))
+#define GPIO_RISING(ch)  (1UL << (2 + (ch)))
+#define GPIO_ENABLE(ch)  (1UL << (6 + (ch)))
+#define GPIO_WAKE        (1UL << 16)
+#define GPIO_ACK(ch)     (1UL << (17 + (ch)))
+#define GPIO_PENDING(ch) (1UL << (21 + (ch)))
+#define GPIO_W1C         (GPIO_WAKE | GPIO_ACK(0) | GPIO_ACK(1))
 
-static uint32_t gpio_irq_pinidx(PinName pin)
-{
-    uint8_t idx;
-    const uint32_t pinmap_gpio_irq[GPIO_NUM] = {
-        /* GPIO 0 ~ 13 */
-        PB_0, PB_1, PB_2, PB_3, PB_4, PB_5, PB_6, PB_7, PB_8, PB_9, PA_8, PA_9, PC_0, PC_1,
-        /* GPIO 14 ~ 21, Not support interrupt */
-        NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE,
-        /* GPIO 22 ~ 27 */
-        PD_0, PD_1, PD_2, PD_3, PA_0, PA_1
-    };
+static struct {
+    gpio_t *owner;
+    void (*callback)(void *);
+    void *arg;
+    uint32_t selector;
+    uint32_t generation;
+} channels[CHANNEL_NUM];
 
-    for(idx = 0; idx < GPIO_NUM; idx++) {
-        if(pinmap_gpio_irq[idx] ==  NONE) {
-            continue;
-        } else if(pinmap_gpio_irq[idx] == (uint32_t)pin) {
-            break;
-        }
-    }
-
-    if(GPIO_NUM == idx) {
-        configASSERT(idx < GPIO_NUM);
-    }
-    return idx;
+int gpio_irq_selector(int index) {
+    /* QFN40 lacks IO10/11. IO14..21 have no IRQ routing. The five-bit
+     * INTSEL fields can reach all six upper pads, unlike PWRCTRL. */
+    if ((index >= 0 && index <= 9) || index == 12 || index == 13)
+        return index;
+    if (index >= 22 && index < GPIO_NUM)
+        return index - 8;
+    return -1;
 }
 
 static void handle_interrupt_in(void) {
-    /* Read current interrupt register */
-    uint32_t int_ctrl = GPIO_INT_CTRL_REG;
-    uint32_t din_val  = GPIO_DATA_IN_REG;
-    uint32_t idx;
+    uint32_t ctrl = RDA_GPIO->INTCTRL;
+    uint32_t ack = ctrl & GPIO_WAKE;
+    uint32_t generation[CHANNEL_NUM];
 
-    if(int_ctrl & (0x01UL << 16)) {
-        GPIO_INT_CTRL_REG |= (0x01UL << 16);
-        while(GPIO_INT_CTRL_REG & (0x01UL << 16));
+    /* Acknowledge the entire snapshot before callbacks. DIN may already
+     * have changed again by the time a short pulse is serviced. */
+    for (unsigned ch = 0; ch < CHANNEL_NUM; ch++) {
+        generation[ch] = channels[ch].generation;
+        if (ctrl & GPIO_PENDING(ch))
+            ack |= GPIO_ACK(ch);
     }
-    for(idx = GPIO_IRQ_CH0; idx < CHANNEL_NUM; idx++) {
-        if(int_ctrl & (0x01UL << (21 + idx))) {
-            gpio_irq_event flagRiseFall_1, flagRiseFall_2;
-            GPIO_INT_CTRL_REG |= (0x01UL << (17 + idx)); // clear int flag
-            flagRiseFall_1 = (int_ctrl & (0x01UL << (2 + idx))) ? IRQ_RISE : IRQ_FALL;
-            flagRiseFall_2 = (din_val & (0x01UL << channel_pinidxs[idx])) ? IRQ_RISE : IRQ_FALL;
-            if(channel_bothedge_flag[idx]){
-                if(0 != channel_ids[idx]){
-                    irq_handler[idx](channel_ids[idx], flagRiseFall_2, channel_arg[idx]);
-                }
-            }else if(flagRiseFall_1 == flagRiseFall_2) {
-               // if(channel_bothedge_flag[idx]) {
-                   // GPIO_INT_CTRL_REG ^= (0x01UL << (2 + idx));
-               // }
-                if (0 != channel_ids[idx]) {
-                    irq_handler[idx](channel_ids[idx], flagRiseFall_1, channel_arg[idx]);
-                }
-#if defined(GPIO_IRQ_DEBUG)
-                exception_cntr = 0;
-#endif /* GPIO_IRQ_DEBUG */
-            }
-#if defined(GPIO_IRQ_DEBUG)
-            else {
-                exception_cntr++;
-                if(exception_cntr >= 2) {
-                    exception_cntr = 0;
-                    mbed_error_printf("invalid gpio irq: %d,%d\r\n", (int)flagRiseFall_1, (int)flagRiseFall_2);
-                }
-            }
-#endif /* GPIO_IRQ_DEBUG */
-        }
+    if (!ack)
+        return;
+    RDA_GPIO->INTCTRL = (ctrl & ~(GPIO_W1C | GPIO_PENDING(0) | GPIO_PENDING(1))) | ack;
+    __DSB();
+
+    for (unsigned ch = 0; ch < CHANNEL_NUM; ch++) {
+        /* A previous callback may have released or reassigned its peer. */
+        if ((ctrl & GPIO_PENDING(ch)) && (ctrl & GPIO_ENABLE(ch)) &&
+            channels[ch].owner && generation[ch] == channels[ch].generation)
+            channels[ch].callback(channels[ch].arg);
     }
 }
 
-static void irq_handler_entry(uint32_t id, gpio_irq_event event, uint32_t arg) {
-    void(*handler)(void*) = (void(*)(void*))id;
-    switch (event) {
-        case IRQ_RISE: handler((void *)arg); break;
-        case IRQ_FALL: handler((void *)arg);
-        case IRQ_NONE: break;
+/* Called with interrupts masked. Disable the target before changing its
+ * route and polarity. Never acknowledge a peer or clear a shared pending
+ * NVIC interrupt while the other channel is armed. */
+static void gpio_irq_configure(unsigned ch) {
+    gpio_t *obj = channels[ch].owner;
+    uint32_t ctrl = RDA_GPIO->INTCTRL & ~(GPIO_W1C | GPIO_PENDING(ch) |
+                    GPIO_BOTH(ch) | GPIO_RISING(ch) | GPIO_ENABLE(ch));
+    uint32_t shift = 5 * ch;
+    uint32_t selector = obj ? channels[ch].selector : 0x1FUL;
+
+    channels[ch].generation++;
+    RDA_GPIO->INTCTRL = ctrl;
+    /* Keep the unused selectors disconnected as in the vendor setup. */
+    RDA_GPIO->INTSEL = (RDA_GPIO->INTSEL & ~(0x1FUL << shift)) |
+                       (selector << shift) | (0x3FFUL << 10);
+    if (obj && obj->flagR)
+        ctrl |= obj->flagF ? GPIO_BOTH(ch) : GPIO_RISING(ch);
+    RDA_GPIO->INTCTRL = ctrl | GPIO_ACK(ch);
+    if (!(ctrl & (GPIO_ENABLE(0) | GPIO_ENABLE(1)))) {
+        NVIC_DisableIRQ(GPIO_IRQn);
+        NVIC_ClearPendingIRQ(GPIO_IRQn);
     }
+    if (obj && (obj->flagR || obj->flagF)) {
+        RDA_GPIO->INTCTRL = ctrl | GPIO_ENABLE(ch);
+        NVIC_EnableIRQ(GPIO_IRQn);
+    }
+    __DSB();
 }
 
 int gpio_irq_init(gpio_t *obj, uint32_t handler, uint32_t arg) {
-    uint32_t regval;
+    if (!obj || !handler)
+        return -1;
 
-    if (obj->pin == NC) return -1;
+    int index;
+    for (index = 0; index < GPIO_NUM; index++)
+        if (PinMap_GPIO[index].pin == obj->pin)
+            break;
+    int selector = gpio_irq_selector(index);
+    if (selector < 0)
+        return -1;
 
-    obj->ch = (uint16_t)gpio_irq_ava_chidx();
-    MBED_ASSERT(CHANNEL_NUM != obj->ch);
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    unsigned ch = CHANNEL_NUM;
+    for (unsigned i = 0; i < CHANNEL_NUM; i++) {
+        if (channels[i].owner == obj) {
+            ch = i;
+        } else if (!channels[i].owner) {
+            if (ch == CHANNEL_NUM)
+                ch = i;
+        } else if (channels[i].selector == (uint32_t)selector) {
+            /* Do not attach a second object to an already claimed pad. */
+            ch = CHANNEL_NUM;
+            break;
+        }
+    }
+    if (ch == CHANNEL_NUM) {
+        __set_PRIMASK(mask);
+        return -1;
+    }
 
-    irq_handler[obj->ch] = irq_handler_entry;
-
-    channel_ids[obj->ch] = handler;
-    channel_pinidxs[obj->ch] = gpio_irq_pinidx(obj->pin);
-    channel_arg[obj->ch] = arg;
-    regval = RDA_GPIO->INTSEL & ~(0x3FFUL << 10);
-    RDA_GPIO->INTSEL = regval |  (0x3FFUL << 10);
-
+    obj->ch = ch;
+    obj->flagR = obj->flagF = 0;
+    channels[ch].owner = obj;
+    channels[ch].callback = (void (*)(void *))handler;
+    channels[ch].arg = (void *)arg;
+    channels[ch].selector = selector;
+    gpio_irq_configure(ch);
     NVIC_SetVector(GPIO_IRQn, (uint32_t)handle_interrupt_in);
-    NVIC_SetPriority(GPIO_IRQn, 0x1FUL);
+    NVIC_SetPriority(GPIO_IRQn, configLIBRARY_LOWEST_INTERRUPT_PRIORITY);
+    __set_PRIMASK(mask);
     return 0;
 }
 
 void gpio_irq_free(gpio_t *obj) {
-    channel_ids[obj->ch] = 0;
+    if (!obj)
+        return;
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    for (unsigned ch = 0; ch < CHANNEL_NUM; ch++) {
+        if (channels[ch].owner != obj)
+            continue;
+        channels[ch].owner = NULL;
+        channels[ch].callback = NULL;
+        channels[ch].arg = NULL;
+        obj->ch = CHANNEL_NUM;
+        obj->flagR = obj->flagF = 0;
+        gpio_irq_configure(ch);
+        break;
+    }
+    __set_PRIMASK(mask);
 }
 
 void gpio_irq_set(gpio_t *obj, gpio_irq_event event, uint32_t enable) {
-    uint32_t reg_val;
-    uint16_t intEn;
-    MBED_ASSERT(1 >= obj->ch);
-
-    if(IRQ_RISE == event) {
-        obj->flagR = (uint8_t)enable;
-    } else {
-        obj->flagF = (uint8_t)enable;
-    }
-    if(obj->flagR && obj->flagF)
-        channel_bothedge_flag[obj->ch] = 1U;
-    else
-        channel_bothedge_flag[obj->ch] = 0U;
-    if(obj->flagR || obj->flagF)
-        intEn = 1;
-    else
-        intEn = 0;
-
-    if(0 == intEn) {
-        GPIO_INT_CTRL_REG &= ~(0x01UL << (6 + obj->ch));
-    } else {
-        /* Set interrupt select reg */
-        NVIC_DisableIRQ(GPIO_IRQn);
-        if(!(obj->flagF && obj->flagR)){
-            reg_val = GPIO_INT_SEL_REG & ~(0x1FUL << (5 * obj->ch));
-            GPIO_INT_SEL_REG = reg_val | ((0x1FUL & ((channel_pinidxs[obj->ch] >= 22) ? (channel_pinidxs[obj->ch] - 8) : channel_pinidxs[obj->ch])) << (5 * obj->ch));
+    if (!obj || event == IRQ_NONE || event > IRQ_BOTH)
+        return;
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    for (unsigned ch = 0; ch < CHANNEL_NUM; ch++) {
+        if (channels[ch].owner != obj)
+            continue;
+        uint8_t rise = (event & IRQ_RISE) ? !!enable : obj->flagR;
+        uint8_t fall = (event & IRQ_FALL) ? !!enable : obj->flagF;
+        if (rise != obj->flagR || fall != obj->flagF) {
+            obj->flagR = rise;
+            obj->flagF = fall;
+            gpio_irq_configure(ch);
         }
-
-        /* Set interrupt control reg */
-        reg_val = GPIO_INT_CTRL_REG & ~(0x01UL << (2 + obj->ch));
-        GPIO_INT_CTRL_REG = reg_val | (((channel_bothedge_flag[obj->ch]) ? (reg_val | (0x01U << obj->ch)) : (((1U == obj->flagR)) ? ((0x01UL << (2 + obj->ch)) | (0x01UL << (17+obj->ch))) : (0x00UL)))
-                                    | (0x01UL << (6 + obj->ch)));
-        NVIC_EnableIRQ(GPIO_IRQn);
+        break;
     }
+    __set_PRIMASK(mask);
 }
 
 void gpio_irq_enable() {
