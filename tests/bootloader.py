@@ -533,6 +533,26 @@ def check_persistence(rom, alt):
     call(cold, "HAL_FlashVars_IncreaseBootCount")
     assert call(cold, "HAL_FlashVars_GetBootFailures") == 1
 
+    # Both Mbed and the first ALT images must retain RGB, meter data,
+    # timestamp and channels. Only boot_count should change on startup.
+    mbed = struct.pack("<HH", 12, 11) + bytes(range(4, 64))
+    pad = b"\xA5" * 4
+    early_alt = mbed[:28] + pad + mbed[28:56] + bytes(4) + mbed[56:60] + pad + mbed[60:] + pad
+    buf = arg + 128
+    for blob in (mbed, early_alt):
+        u.mem_write(buf, blob)
+        u.reg_write(UC_ARM_REG_R0 + 1, buf)
+        u.reg_write(UC_ARM_REG_R0 + 2, len(blob))
+        assert call(board, "ef_set_env_blob", b"OBK_FV") == 0
+        cold = start(board.flash())
+        call(cold, "HAL_FlashVars_IncreaseBootCount")
+        cold.cpu.reg_write(UC_ARM_REG_R0 + 1, buf)
+        cold.cpu.reg_write(UC_ARM_REG_R0 + 2, 80)
+        cold.cpu.reg_write(UC_ARM_REG_R0 + 3, 0)
+        assert call(cold, "ef_get_env_blob", b"OBK_FV") == 64
+        assert cold.cpu.mem_read(buf, 64) == struct.pack("<H", 13) + mbed[2:]
+    print("Mbed and early ALT retained variables reload in the 64-byte OBK_FV format")
+
     board.initial = board.flash()
     board.low, board.high = 0xFF000, 0x100000
     mac = bytes.fromhex("024455667788")
