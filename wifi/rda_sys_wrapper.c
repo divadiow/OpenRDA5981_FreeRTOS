@@ -585,6 +585,22 @@ void __wrap_free(void* mem)
 /* --wrap=malloc and friends only cover the public API. Newlib also calls
  * the _r functions directly, e.g. from strtod. Keep one allocation domain
  * so that pointers can cross either API and the heap metrics include both. */
+// GCC 9 nano's _reclaim_reent frees the conversion freelist and its
+// container, but leaves the separately linked powers of five behind.
+void rda_reclaim_reent(struct _reent *state)
+{
+#if defined(_REENT_SMALL) && defined(_REENT_MP_P5S)
+    if (state->_mp) {
+        while (_REENT_MP_P5S(state)) {
+            struct _Bigint *item = _REENT_MP_P5S(state);
+            _REENT_MP_P5S(state) = item->_next;
+            vPortFree(item);
+        }
+    }
+#endif
+    _reclaim_reent(state);
+}
+
 static void *newlib_result(struct _reent *r, void *ptr)
 {
     if (!ptr && r)

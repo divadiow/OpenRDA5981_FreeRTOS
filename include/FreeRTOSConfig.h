@@ -17,6 +17,9 @@ extern uint32_t SystemCoreClock;
 #define configCHECK_FOR_STACK_OVERFLOW	2
 /* Keep errno and newlib decimal conversion caches local to each task. */
 #define configUSE_NEWLIB_REENTRANT 1
+struct _reent;
+void rda_reclaim_reent(struct _reent *state);
+#define configDEINIT_TLS_BLOCK(state) rda_reclaim_reent(&(state))
 #define configUSE_RECURSIVE_MUTEXES		1
 #define configSUPPORT_HEAP_REALLOC      1
 #define configUSE_MALLOC_FAILED_HOOK	1
