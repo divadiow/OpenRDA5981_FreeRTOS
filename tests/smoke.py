@@ -744,6 +744,22 @@ def gpio_direction(uc, access, addr, length, value, data):
     wr(0x40001010, (rd(0x40001010) & ~bit) | (bit if value else 0))
 
 u.hook_add(UC_HOOK_MEM_WRITE, gpio_direction, begin=0x42020200, end=0x4202027f)
+# These pads only offer PWL/LPG. The ADC and counter hooks are stubs.
+for bad in (b"1 PWM", b"26 PWM_n", b"2 PWM_ScriptOnly", b"3 ADC", b"3 Counter_r", b"3 Counter_f"):
+    assert command(b"SetPinRole " + bad) == 4, bad
+for pin in (1, 2, 26):
+    assert not run("HAL_PIN_CanThisPinBePWM", pin)
+for pin in (0, 8):
+    assert command(b"SetPinRole %d PWM" % pin) == 0
+    run("HAL_PIN_PWM_Update", pin, 0x42480000)  # 50%
+pwm_enable = rd(s["PWM_MATCH"]) - 4  # EXIF MISCCFG precedes PWM0CFG
+assert rd(pwm_enable) & 0x500 == 0x500
+assert command(b"SetPinRole 0 None") == 0
+assert rd(pwm_enable) & 0x500 == 0x100 and rd(0x40000008) & 4
+assert command(b"SetPinRole 8 None") == 0
+assert not (rd(pwm_enable) & 0x500 or rd(0x40000008) & 4)
+print("RDA role validation and independent PWM stop OK")
+
 selectors = {i: i for i in (*range(10), 12, 13)}
 selectors.update({22: 14, 23: 15})
 for pin in range(29):
@@ -754,6 +770,9 @@ for bad in (b"PinDeepSleep -1", b"PinDeepSleep 1x", b"PinDeepSleep 42949673", b"
 assert command(b"PinDeepSleep 10") == 5 and not rd(s["g_bWantPinDeepSleep"])
 assert not rd(s["g_reset"])
 assert command(b"SetPinRole 3 dInput_NoPullUp") == 0
+for bad in (b"PinDeepSleep600", b"DeepSleep3 5", b"DSEdge1 1", b"PinDeepSleep $duration",
+            b"PinDeepSleep 30 $ioPin", b"PinDeepSleep -0"):
+    assert command(bad) == 4 and not rd(s["g_reset"]), bad
 assert command(b"PinDeepSleep") == 0 and rd(s["rdaWakePin"]) == 3
 assert command(b"DeepSleep 5") == 5
 run("RESET_ScheduleModuleReset", 0)
@@ -790,6 +809,41 @@ for _ in range(2):
     assert not stopped
 assert not rd(s["rdaSleepSeconds"]) and not rd(s["g_reset"])
 u.mem_write(s["otaBusy"], b"\0")
+
+# A pending reboot must wait for the same lock used during upload.
+run("RESET_ScheduleModuleReset", 1)
+assert run("HAL_RDA5981_TryLockOTA") == 1
+run("Main_OnEverySecond", stop=["HAL_RebootModule"])
+assert not stopped and rd(s["g_reset"]) == 1 and "HAL_Run_WDT" in trace
+run("HAL_RDA5981_UnlockOTA")
+run("Main_OnEverySecond", stop=["HAL_RebootModule"])
+assert stopped == "HAL_RebootModule" and flag("otaBusy")
+run("HAL_RDA5981_UnlockOTA")
+run("RESET_ScheduleModuleReset", 0)
+
+# Even a pin-only startup sleep must wait through normal boot accounting.
+assert command(b"PinDeepSleep 0 3") == 0
+for second in range(1, 6):
+    wr(s["xTickCount"], second * 1000)
+    run("Main_OnEverySecond", stop=["HAL_RDA5981_DeepSleep", "HAL_RebootModule"])
+    assert not stopped and not flag("g_bBootMarkedOK") and not flag("otaBusy")
+    assert rd(s["g_reset"]) == 1 and "HAL_Run_WDT" in trace
+
+# Model a task requesting restart during the final save.
+def late_restart(uc, addr, size, data):
+    if flag("otaBusy"):
+        uc.reg_write(UC_ARM_REG_R0, 3)
+        uc.reg_write(UC_ARM_REG_PC, s["RESET_ScheduleModuleReset"] | 1)
+
+save_fn = s["CFG_Save_IfThereArePendingChanges"]
+hook_restart = u.hook_add(UC_HOOK_CODE, late_restart, begin=save_fn, end=save_fn)
+wr(s["xTickCount"], 6000)
+run("Main_OnEverySecond", stop=["HAL_RDA5981_DeepSleep", "HAL_RebootModule"])
+u.hook_del(hook_restart)
+assert not stopped and flag("g_bBootMarkedOK") and "HAL_FlashVars_SaveBootComplete" in trace
+assert rd(s["g_reset"]) == 3 and rd(s["rdaWakePin"]) == 0xffffffff and not flag("otaBusy")
+run("RESET_ScheduleModuleReset", 0)
+print("Boot success before sleep, restart override and OTA exclusion OK")
 
 def clock(uc, access, addr, size, value, data):
     wr(addr, (rd(addr) + data) & 0xffffffff)
@@ -846,6 +900,9 @@ for pin, seconds, level, edge in [(0, 0, 1, 2), (3, 5, 0, 2), (22, 0, 0, 1), (22
     assert shutdown[0] & 0x60000 == (0x60000 if seconds else 0)
     assert not seconds or rd(0x40000020) == seconds * 100
     assert rd(0x4000004c) == 0x18001004 and not rd(0x4000000c) & 0x200
+    # Resume the test CPU from the simulated terminal power-down.
+    wr(s["uxCriticalNesting"], 0)
+    u.reg_write(UC_ARM_REG_BASEPRI, 0)
     u.reg_write(UC_ARM_REG_PRIMASK, 0)
     u.mem_write(s["otaBusy"], b"\0")
     run("RESET_ScheduleModuleReset", 0)
