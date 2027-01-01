@@ -63,6 +63,11 @@ __IO uint32_t *PWM_MATCH[] = {
     &( RDA_PWM->PWL1CFG)
 };
 
+/* Multiple pads can route the same channel, and every channel shares
+ * CLKGATE1. Keep the clock on as long as any PWM object is in use. */
+static uint8_t pwm_users[PWM_7 + 1];
+static uint8_t active_channels;
+
 static uint32_t BaseClk_PWM[PWM_CLK_IDX_NUM] = {0UL};
 
 static PinName PWM_DIFF_CHN[PWM_DIFF_CHN_NUM]= {0UL};
@@ -129,8 +134,11 @@ void pwmout_init(pwmout_t* obj, PinName pin)
         PWM_DIFF_CHN[1] = pin;
     }
 
-    /* Enable PWM Clock-gating */
+    core_util_critical_section_enter();
+    if (pwm_users[pwm]++ == 0)
+        active_channels++;
     PWM_CLKGATE_REG |= (0x01UL << 2);
+    core_util_critical_section_exit();
 
     /* Init PWM clock source and divider */
     if (PWM_4 >= pwm) {
@@ -175,8 +183,15 @@ void pwmout_init(pwmout_t* obj, PinName pin)
 
 void pwmout_free(pwmout_t* obj)
 {
-    /* Disable PWM Clock-gating */
-    PWM_CLKGATE_REG &= ~(0x01UL << 2);
+    gpio_t gpio;
+    core_util_critical_section_enter();
+    if (pwm_users[obj->channel] && --pwm_users[obj->channel] == 0) {
+        pwmout_stop(obj);
+        if (--active_channels == 0)
+            PWM_CLKGATE_REG &= ~(0x01UL << 2);
+    }
+    gpio_init_in(&gpio, obj->pin);
+    core_util_critical_section_exit();
 }
 
 void pwmout_sync_write(pwmout_t *obj, float value, uint8_t duty_sel)
