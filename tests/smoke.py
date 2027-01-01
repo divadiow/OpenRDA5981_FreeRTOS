@@ -119,7 +119,9 @@ def run(fn, *args, stop=(), irq=0):
     for i, v in enumerate(args):
         u.reg_write(UC_ARM_REG_R0 + i, v)
     try:
-        u.emu_start(s[fn] | 1, 0x18004000, count=1500000)
+        # A dirty pin layout can trigger EasyFlash garbage collection on this tick.
+        limit = 6000000 if fn == "Main_OnEverySecond" else 1500000
+        u.emu_start(s[fn] | 1, 0x18004000, count=limit)
     except Exception:
         print(trace, hex(u.reg_read(UC_ARM_REG_PC)))
         raise
@@ -772,6 +774,15 @@ run("vTaskDelete", worker)
 assert rd(s["xFreeBytesRemaining"]) == before
 print("Per-task newlib state and decimal cache reclaimed")
 
+# Mirror GPIO direction bit-band writes into DIR. The wake selector must
+# match a live input, even when its role is absent from the button map.
+u.mem_map(0x42020000, 4096)
+def gpio_direction(uc, access, addr, length, value, data):
+    bit = 1 << ((addr - 0x42020200) // 4)
+    wr(0x40001010, (rd(0x40001010) & ~bit) | (bit if value else 0))
+
+u.hook_add(UC_HOOK_MEM_WRITE, gpio_direction, begin=0x42020200, end=0x4202027f)
+
 # Exercise the web worker against short reads and the real REST dispatch.
 def web_checks():
     incoming, outgoing = bytearray(), bytearray()
@@ -826,11 +837,13 @@ def web_checks():
         assert json.loads(get(b"api/info").split(b"\r\n\r\n", 1)[1])["flash_size_bytes"] == capacity
         original = len(flash)
         flash.extend(bytes(capacity - original))
+        saved = flash[capacity - 4:capacity]
         flash[capacity - 4:capacity] = b"TAIL"
         assert get(b"api/flash/%x-4" % (capacity - 4)).endswith(b"TAIL")
         assert get(b"api/flash/%x-5" % (capacity - 4)).startswith(b"HTTP/1.1 400")
         assert get(b"api/flash/%x-1" % (capacity + 4096)).startswith(b"HTTP/1.1 400")
         assert run("HAL_FlashEraseSector", capacity - 4096) == 0xffffffff
+        flash[capacity - 4:capacity] = saved
         del flash[original:]
     reply = post(b"cmnd", b"SetChannel 4 456")
     assert "res" in json.loads(reply.split(b"\r\n\r\n", 1)[1])
@@ -850,6 +863,31 @@ def web_checks():
     assert command(b"SetPinChannel IO3 0x03 0") == 0
     assert run("PIN_GetPinChannelForPinIndex", 3) == 3
     assert command(b"SetPinChannel IO3 0") == 0
+    # No edge may hit channel zero while the new counter is being armed.
+    chunk = 1024
+    roles = json.loads(get(b"api/pins").split(b"\r\n\r\n", 1)[1])["rolenames"]
+    rising, falling = roles.index("Counter_r"), roles.index("Counter_f")
+    def check_order(uc, addr, size, data):
+        if reg() == 0 and reg(1) == 11:
+            assert not rd(0x4000101c) & 0xc0
+    setter = s["PIN_SetPinChannelForPinIndex"]
+    guard = u.hook_add(UC_HOOK_CODE, check_order, begin=setter, end=setter)
+    for layout in (None, {"roles": [rising], "channels": [11]}, {"channels": [11], "roles": [rising]}):
+        if layout:
+            assert post(b"pins", json.dumps(layout).encode()).startswith(b"HTTP/1.1 200")
+        else:
+            assert b"Pins update" in get(b"cfg_pins?0=%d&r0=11" % rising)
+        assert run("RDA_InterruptAttached", 0) and run("PIN_GetPinChannelForPinIndex", 0) == 11
+        assert command(b"ClearIO") == 0 and not rd(0x4000101c) & 0xc0
+    u.hook_del(guard)
+    def set_roles(values, status):
+        assert post(b"pins", json.dumps({"roles": values}).encode()).startswith(b"HTTP/1.1 %d" % status)
+    set_roles([0, rising, falling], 200)
+    set_roles([rising, rising, falling], 400)
+    assert not run("RDA_InterruptAttached", 0)
+    set_roles([rising, 0, falling], 200)  # release IO1 before arming IO0
+    assert [run("RDA_InterruptAttached", pin) for pin in (0, 1, 2)] == [1, 0, 1]
+    assert command(b"ClearIO") == 0
     for h in hooks:
         u.hook_del(h)
     print("HTTP split headers, EOF, backup range and static IP form OK")
@@ -992,16 +1030,8 @@ assert command(b"PowerSave 1") == 5 and not flag("g_powersave")
 for bad in (b"0", b"-1", b"42949673", b"4294967297", b"1x", b"2 3"):
     assert command(b"DeepSleep " + bad) == 4, bad
 
-# Mirror GPIO direction bit-band writes into DIR. The wake selector must
-# match a live input, even when its role is absent from the button map.
-u.mem_map(0x42020000, 4096)
-def gpio_direction(uc, access, addr, length, value, data):
-    bit = 1 << ((addr - 0x42020200) // 4)
-    wr(0x40001010, (rd(0x40001010) & ~bit) | (bit if value else 0))
-
-u.hook_add(UC_HOOK_MEM_WRITE, gpio_direction, begin=0x42020200, end=0x4202027f)
-# These pads only offer PWL/LPG. The ADC and counter hooks are stubs.
-for bad in (b"1 PWM", b"26 PWM_n", b"2 PWM_ScriptOnly", b"3 ADC", b"3 Counter_r", b"3 Counter_f"):
+# These pads only offer PWL/LPG. ADC and unroutable counters are unavailable.
+for bad in (b"1 PWM", b"26 PWM_n", b"2 PWM_ScriptOnly", b"3 ADC", b"14 Counter_r", b"21 Counter_f"):
     assert command(b"SetPinRole " + bad) == 4, bad
 for pin in (1, 2, 26):
     assert not run("HAL_PIN_CanThisPinBePWM", pin)
@@ -1022,6 +1052,60 @@ assert rd(pwm_enable) & 0x500 == 0x100 and rd(0x40000008) & 4
 assert command(b"SetPinRole 8 None") == 0
 assert not (rd(pwm_enable) & 0x500 or rd(0x40000008) & 4)
 print("RDA role validation and independent PWM stop OK")
+
+for pin in range(29):
+    want = pin if pin in (*range(10), 12, 13) else pin - 8 if 22 <= pin <= 27 else 0xffffffff
+    assert run("gpio_irq_selector", pin) == want
+ctrl, sel = 0x4000101c, 0x40001034
+def pulse(mask):
+    # Inject latched interrupts with DIN already low. A short pulse must
+    # count even if the live level has changed by the time the ISR runs.
+    assert rd(rd(0xe000ed08) + 21 * 4) == s["handle_interrupt_in"] | 1
+    wr(ctrl, (rd(ctrl) & 0xffff) | (mask << 21))
+    run("handle_interrupt_in", irq=21)
+    assert (rd(ctrl) >> 17) & 3 == mask
+    assert "CHANNEL_Add" not in trace
+    wr(ctrl, rd(ctrl) & 0xffff)
+assert command(b"SetPinRole 3 PWM") == 0 and command(b"ClearIO") == 0
+for pin, ch, role in [(3, 6, b"Counter_r"), (27, 7, b"Counter_f")]:
+    assert command(b"SetPinChannel %d %d" % (pin, ch)) == 0
+    assert command(b"SetPinRole %d " % pin + role) == 0
+assert rd(sel) & 0x3ff == 3 | (19 << 5) and rd(ctrl) & 0xcf == 0xc4
+counter_r = run("PIN_GetPinRoleForPinIndex", 3)
+assert command(b"SetPinRole 12 Counter_r") == 4
+for mask in (3, 1, 3, 0):
+    pulse(mask)
+run("PIN_ticks", 0)
+assert run("CHANNEL_Get", 6) == 3 and run("CHANNEL_Get", 7) == 2
+pulse(1)
+assert command(b"SetPinChannel 3 8") == 0
+assert run("CHANNEL_Get", 6) == 4
+pulse(3)
+assert command(b"SetPinRole 27 None") == 0
+assert command(b"SetPinRole 12 Counter_r") == 0
+assert rd(sel) & 0x3ff == 3 | (12 << 5) and rd(ctrl) & 0xcf == 0xcc
+pulse(1)
+run("PIN_ApplyCounterDeltas")
+assert run("CHANNEL_Get", 8) == 2 and run("CHANNEL_Get", 7) == 3
+pulse(1)
+assert command(b"SetPinRole 3 Counter_f") == 0
+assert run("CHANNEL_Get", 8) == 3
+assert rd(ctrl) & 0xcf == 0xc8
+for pin in (3, 12):
+    assert command(b"SetPinRole %d None" % pin) == 0
+assert not rd(ctrl) & 0xc0
+# Simulate a saved layout from before the two-counter limit. Freeing a
+# slot must rearm the inactive counter without requiring another reboot.
+u.mem_write(s["g_enable_pins"], b"\0")
+for pin in (0, 1, 2):
+    run("PIN_SetPinRoleForPinIndex", pin, counter_r)
+u.mem_write(s["g_enable_pins"], b"\1")
+run("PIN_SetupPins")
+assert [run("RDA_InterruptAttached", pin) for pin in range(3)] == [1, 1, 0]
+assert command(b"SetPinRole 0 None") == 0
+assert [run("RDA_InterruptAttached", pin) for pin in range(3)] == [0, 1, 1]
+assert command(b"ClearIO") == 0 and not rd(ctrl) & 0xc0
+print("Both GPIO counters, simultaneous pulses, channel edits and reuse OK")
 
 selectors = {i: i for i in (*range(10), 12, 13)}
 selectors.update({22: 14, 23: 15})
