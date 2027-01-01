@@ -122,7 +122,7 @@ LDFLAGS = -u _printf_float -Wl,--wrap=printf -Wl,--wrap=puts \
   -Wl,--print-memory-usage -L./wifi/lib/TOOLCHAIN_GCC_ARM \
   -Wl,--gc-sections -lwifi_sta_ap -lm
   
-include $(OBK_DIR)/platforms/RDA5981_ALT/OpenBeken.mk
+include $(OBK_DIR)/platforms/RDA5981/OpenBeken.mk
 
 # Keep all objects under this SDK, including sources from the parent checkout.
 OBJ = $(patsubst %.c,$(BUILD_DIR)/%.o,$(SRC_C)) \
@@ -151,7 +151,7 @@ $(BUILD_DIR)/flags: FORCE
 	@cmp -s $@.tmp $@ || mv -f $@.tmp $@
 	@rm -f $@.tmp
 
-$(OBJ): $(BUILD_DIR)/flags Makefile $(OBK_DIR)/platforms/RDA5981_ALT/OpenBeken.mk $(OBK_DIR)/platforms/obk_main.mk
+$(OBJ): $(BUILD_DIR)/flags Makefile $(OBK_DIR)/platforms/RDA5981/OpenBeken.mk $(OBK_DIR)/platforms/obk_main.mk
 $(TARGET): $(OBJ) rda5981x.ld wifi/lib/TOOLCHAIN_GCC_ARM/libwifi_sta_ap.a
 	@mkdir -p $(@D)
 	@$(CC) $(OBJ) $(LDFLAGS) -o $@
