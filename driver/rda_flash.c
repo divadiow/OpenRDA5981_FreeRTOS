@@ -57,16 +57,21 @@ void rda5981_detect_flash_size(void)
            valid ? "" : " (unverified, using default)");
 }
 
+// System data uses mapped addresses, OTA and the HAL use offsets. Never
+// wrap an out-of-range request into the bootloader or another partition.
+static int flash_offset(r_u32 *addr, r_u32 len)
+{
+    if (*addr >= RDA_FLASH_BASE) *addr -= RDA_FLASH_BASE;
+    return *addr >= RDA5991H_PARTITION_TABLE_END_ADDR - RDA_FLASH_BASE &&
+           *addr < flash_size && len <= flash_size - *addr;
+}
+
 int rda5981_read_flash(r_u32 addr, char *buf, r_u32 len)
 {
     int ret = 0;
     char *temp_buf = NULL, *temp_buf_aligned;
 
-    addr &= (flash_size -1);
-    if (addr < RDA5991H_PARTITION_TABLE_END_ADDR-0x18000000) {
-        printf(" couldn't read system data\n");
-        return -1;
-    }
+    if (!buf || !flash_offset(&addr, len)) return -1;
 
     if ((r_u32)buf % 4) {
         temp_buf = pvPortMalloc(len + 3);
@@ -84,9 +89,17 @@ int rda5981_read_flash(r_u32 addr, char *buf, r_u32 len)
     }
 
     core_util_critical_section_enter();
-    //RDA5991H_READ_FLASH(addr, temp_buf_aligned, len);
     spi_flash_flush_cache();
-    SPI_FLASH_READ_DATA_FOR_MBED((void *)addr, temp_buf_aligned, len);
+    // ROM uses a word load even for a short tail. At the physical end,
+    // fetch the final aligned word instead of reading beyond the device.
+    if (addr + ((len + 3U) & ~3U) > flash_size) {
+        r_u32 last, prefix = len & ~3U;
+        if (prefix) SPI_FLASH_READ_DATA_FOR_MBED((void *)addr, temp_buf_aligned, prefix);
+        SPI_FLASH_READ_DATA_FOR_MBED((void *)(flash_size - 4), &last, 4);
+        r_memcpy(temp_buf_aligned + prefix, (char *)&last + ((addr + prefix) & 3U), len - prefix);
+    } else {
+        SPI_FLASH_READ_DATA_FOR_MBED((void *)addr, temp_buf_aligned, len);
+    }
     core_util_critical_section_exit();
 
     if (temp_buf_aligned != buf)
@@ -146,19 +159,8 @@ void rda5981_spi_erase_partition(void *src, r_u32 counts)
 //@len must be 4k aligment
 int rda5981_erase_flash(r_u32 addr, r_u32 len)
 {
-    //printf( "erase flash :%x:%x\n", addr, len);
-
-    addr &= (flash_size - 1);
-    if (addr < RDA5991H_PARTITION_TABLE_END_ADDR-0x18000000) {
-        printf( "couldn't erase system data\n");
-        return -1;
-    }
-
-    //addr &= (flash_size -1);
-
-    if (len & (SECTOR_SIZE-1)) {
-        len = ((len+SECTOR_SIZE) & (~(SECTOR_SIZE-1)));
-    }
+    if (!flash_offset(&addr, len) || (addr & (SECTOR_SIZE - 1))) return -1;
+    len = (len + SECTOR_SIZE - 1) & ~(SECTOR_SIZE - 1);
 
     core_util_critical_section_enter();
     rda5981_spi_erase_partition((void*)addr, len);
@@ -172,11 +174,7 @@ int rda5981_write_flash(r_u32 addr, char *buf, r_u32 len)
     int ret = 0;
     r_u8 *temp_buf = NULL, *temp_buf_aligned;
     r_u8 *check_buf = NULL;
-    addr &= (flash_size -1);
-    if (addr < RDA5991H_PARTITION_TABLE_END_ADDR-0x18000000) {
-        printf( "couldn't write system data\n");
-        return -1;
-    }
+    if (!buf || !flash_offset(&addr, len)) return -1;
 
     if ((r_u32)buf % 4) {
         temp_buf = pvPortMalloc(len + 3);
