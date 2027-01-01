@@ -9,12 +9,16 @@
 #include "rda5981_sys_data.h"
 #include "rda_flash.h"
 
+void HAL_RDA5981_LoadMac(void);
 void Main_Init(void);
 void Main_OnEverySecond(void);
 uint8_t macaddr[6];
 
 void obk_task(void *arg)
 {
+    /* EasyFlash needs its recursive mutex. Resolve the station address
+       after scheduler startup but before either Wi-Fi interface starts. */
+    HAL_RDA5981_LoadMac();
     printf("RDA5981 FreeRTOS: starting Wi-Fi, free heap %lu\r\n",
            (unsigned long)xPortGetFreeHeapSize());
     if (rda59xx_wifi_init() != 0)
@@ -39,8 +43,7 @@ void entry_main(void)
     rda5981_detect_flash_size();
     if (rda5981_flash_read_mac_addr(macaddr) || (macaddr[0] & 1) ||
         !memcmp(macaddr, (uint8_t[6]){0}, 6)) {
-        /* No factory MAC. Use a temporary local unicast address for
-           this boot without rewriting the system data sector. */
+        /* Fallback for a blank module even if EasyFlash is unavailable. */
         rda_get_random_bytes(macaddr, sizeof macaddr);
         macaddr[0] = (macaddr[0] & 0xfe) | 2;
     }

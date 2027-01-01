@@ -127,6 +127,7 @@ typedef struct {
 #define RDA5981_SYS_DATA_IP_LENGTH 8
 
 #define RDA5981_FLAG_FLAG "RDA5981"
+#define RDA5981_SYS_DATA_READ_ERROR (-4)
 
 typedef struct
 {
