@@ -426,8 +426,10 @@ static r_s32 rda59xx_ap_enable_internal(rda59xx_ap_info *ap_info)
         }
     }
     netifapi_netif_set_up(&lwip_ap_netif);
+    LOCK_TCPIP_CORE();
     dhcps_set_addr_pool(1, (ip_addr_t *)&(r_ap_info.dhcps), (ip_addr_t *)&(r_ap_info.dhcpe));
     dhcps_init(&lwip_ap_netif);
+    UNLOCK_TCPIP_CORE();
 
     return R_NOERR;
 }
@@ -450,7 +452,9 @@ static r_s32 rda59xx_ap_disable_internal()
     netifapi_netif_set_link_down(&lwip_ap_netif);
     msg.type = RDA59XX_WLAND_AP_STOP;
     rda59xx_send_wland_msg(&msg, RDA_WAIT_FOREVER);
+    LOCK_TCPIP_CORE();
     dhcps_deinit();
+    UNLOCK_TCPIP_CORE();
 
     return res;
 }
