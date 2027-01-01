@@ -517,6 +517,8 @@ extern serial_t stdio_uart;
 static int console_enabled = 1;
 void rda_console_enable(int enabled)
 {
+    // UART0 may have been running at a peripheral's baud and parity.
+    if (enabled && !console_enabled) stdio_uart_inited = 0;
     console_enabled = enabled;
 }
 

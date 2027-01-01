@@ -189,7 +189,7 @@ void serial_format(serial_t *obj, int data_bits, SerialParity parity, int stop_b
             break;
     }
 
-    obj->uart->LCR |= (data_bits            << 0
+    obj->uart->LCR = (obj->uart->LCR & ~0x3fUL) | (data_bits            << 0
                      | stop_bits            << 2
                      | parity_enable        << 3
                      | parity_select        << 4);
@@ -208,7 +208,7 @@ static inline void uart_irq(uint32_t iir, uint32_t index, RDA_UART_TypeDef *puar
         default: return;
     }
 
-    if ((RxIrq == irq_type) && ((NC != uart_data[index].sw_rts.pin) && ((puart->MCR & AFCE_MASK) != 1))) {
+    if ((RxIrq == irq_type) && ((NC != uart_data[index].sw_rts.pin) && ((puart->MCR & AFCE_MASK) == 0))) {
         gpio_write(&uart_data[index].sw_rts, 1);
         // Disable interrupt if it wasn't enabled by other part of the application
         if (!uart_data[index].rx_irq_set_api)
@@ -217,7 +217,7 @@ static inline void uart_irq(uint32_t iir, uint32_t index, RDA_UART_TypeDef *puar
 
     if (uart_data[index].serial_irq_id != 0)
         if ((irq_type != RxIrq) || (uart_data[index].rx_irq_set_api))
-            (irq_handler[index])(index, irq_type);
+            (irq_handler[index])(uart_data[index].serial_irq_id, irq_type);
 }
 
 void uart0_irq() {uart_irq((RDA_UART0->IIR & 0x0FUL), 0, (RDA_UART_TypeDef*)RDA_UART0);}
@@ -273,7 +273,7 @@ int serial_getc(serial_t *obj) {
     while (!serial_readable(obj));
     data = (int)(obj->uart->RBR & 0x00FFUL);
 
-    if (((obj->uart->MCR & AFCE_MASK) != 1) && (NC != uart_data[obj->index].sw_rts.pin)) {  //enable flow control rx
+    if (((obj->uart->MCR & AFCE_MASK) == 0) && (NC != uart_data[obj->index].sw_rts.pin)) {  //enable flow control rx
         gpio_write(&uart_data[obj->index].sw_rts, 0);
         obj->uart->IER |= 1 << RxIrq;
     }
@@ -290,16 +290,10 @@ int serial_readable(serial_t *obj) {
 }
 
 int serial_writable(serial_t *obj) {
-    int isWritable = 1;
-    if(obj->index == 0)
-        return (obj->uart->FSR & TXFIFO_FULL_MASK);  // uart0 not have flow control
-    else {
-        if (((obj->uart->MCR & AFCE_MASK) != 1) && (NC != uart_data[obj->index].sw_cts.pin))  //If flow control: writable if CTS low + UART done
-            isWritable = (gpio_read(&uart_data[obj->index].sw_cts) == 0) && (obj->uart->FSR & TXFIFO_FULL_MASK);
-        else
-            isWritable = (obj->uart->FSR & TXFIFO_FULL_MASK);
-        return isWritable;
-    }
+    // Historical RDA API returns nonzero while transmission is blocked.
+    if (obj->uart->FSR & TXFIFO_FULL_MASK) return TXFIFO_FULL_MASK;
+    return obj->index == 1 && !(obj->uart->MCR & AFCE_MASK) &&
+           uart_data[1].sw_cts.pin != NC && gpio_read(&uart_data[1].sw_cts);
 }
 
 void serial_clear(serial_t *obj) {
@@ -327,33 +321,42 @@ void serial_set_flow_control(serial_t *obj, FlowControl type, PinName rxflow, Pi
     RDA_UART_TypeDef *uart1 = (uint32_t)obj->uart == (uint32_t)RDA_UART1 ? RDA_UART1 : NULL;
     int index = obj->index;
 
+    // UART0 console setup must never change UART1 flow control.
+    if (!uart1) return;
+    uart1->MCR &= ~AFCE_MASK;
     // First, disable flow control completely
     uart_data[index].sw_rts.pin = uart_data[index].sw_cts.pin = NC;
     serial_flow_irq_set(obj, 0);
-    if (FlowControlNone == type) {
-        RDA_GPIO->IFCTRL &= ~(0x01UL << 2); //disable flow control
-        return;
-    }
+    RDA_GPIO->IFCTRL &= ~(1UL << 2);
+    if (FlowControlNone == type) return;
 
     // Check type(s) of flow control to use
     UARTName uart_rts = (UARTName)pinmap_find_peripheral(rxflow, PinMap_UART_RTS);
     UARTName uart_cts = (UARTName)pinmap_find_peripheral(txflow, PinMap_UART_CTS);
 
-    if ((UART_1 == uart_cts) && (NULL != uart1))
+    // Hardware RTS/CTS owns both pads. gpio_init_* would route them
+    // back to GPIO and enable the separate software handshake.
+    if (type == FlowControlRTSCTS) {
+        if (uart_cts != UART_1 || uart_rts != UART_1) return;
+        pinmap_pinout(txflow, PinMap_UART_CTS);
+        pinmap_pinout(rxflow, PinMap_UART_RTS);
+        uart1->MCR |= AFCE_MASK;
+        uart1->FRR = (0x3EUL << 0) | (0x3EUL << 9);
+        RDA_GPIO->IFCTRL |= 1UL << 2;
+        return;
+    }
+
+    if (UART_1 == uart_cts)
     {
         pinmap_pinout(txflow, PinMap_UART_CTS);
         gpio_init_in(&uart_data[index].sw_cts, txflow);
     }
 
-    if((UART_1 == uart_rts) && (NULL != uart1))
+    if (UART_1 == uart_rts)
     {
         pinmap_pinout(rxflow, PinMap_UART_RTS);
         gpio_init_out(&uart_data[index].sw_rts, rxflow);
         serial_flow_irq_set(obj, 1);
     }
-
-    uart1->MCR = uart1->MCR | AFCE_MASK; //enable auto flow control, in this case we don't have to read and write sw_cts & sw_rts
-    uart1->FRR = (0x3EUL << 0) | (0x3EUL << 9); //rts/cts fifo trigger
-    RDA_GPIO->IFCTRL |= 0x01UL << 2; //enable flow control
 }
 
