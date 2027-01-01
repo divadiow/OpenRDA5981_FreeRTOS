@@ -797,7 +797,13 @@ def web_checks():
     assert run("PIN_GetPinChannelForPinIndex", 0) == before
     assert run("PIN_GetPinRoleForPinIndex", 0) == 0
     assert command(b"SetPinChannel IO3 7") == 0 and run("PIN_GetPinChannelForPinIndex", 3) == 7
-    assert command(b"SetPinChannel IO3 1 64") == 4 and run("PIN_GetPinChannelForPinIndex", 3) == 7
+    assert command(b"SetPinChannel IO3 7 9") == 0
+    for bad in (b"1 64", b"4 foo", b"foo 5", b"1x 0", b"$CHmissing", b"1 2 3"):
+        assert command(b"SetPinChannel IO3 " + bad) == 4
+        assert run("PIN_GetPinChannelForPinIndex", 3) == 7
+        assert run("PIN_GetPinChannel2ForPinIndex", 3) == 9
+    assert command(b"SetPinChannel IO3 0x03 0") == 0
+    assert run("PIN_GetPinChannelForPinIndex", 3) == 3
     assert command(b"SetPinChannel IO3 0") == 0
     for h in hooks:
         u.hook_del(h)
