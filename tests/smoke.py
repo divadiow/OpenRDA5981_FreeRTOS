@@ -1,4 +1,4 @@
-"""Run selected Thumb functions in the OpenRDA5981_ALT firmware. No radio or boot ROM."""
+"""Run selected Thumb functions in the OpenRDA5981 FreeRTOS firmware. No radio or boot ROM."""
 
 import sys, subprocess, struct, pathlib
 from unicorn import *
@@ -362,6 +362,7 @@ for i,sym in [(0,"__StackTop"),(1,"Reset_Handler"),(11,"SVC_Handler"),(14,"PendS
 u.mem_write(0x100080,b'\xa5'*(0x1e000))
 run("Reset_Handler", stop=["vTaskStartScheduler"])
 assert stopped == "vTaskStartScheduler" and rd(s["pxCurrentTCB"])
+assert "easyflash_init" not in trace
 for mode,expected in [(0,"001122334455"),(1,"041122334455")]:
     run("rda59xx_get_macaddr",0x20000000,mode)
     assert bytes(u.mem_read(0x20000000,6)).hex()==expected
@@ -401,6 +402,16 @@ for repeat in range(2):
     assert run("HAL_Configuration_ReadConfigMemory",ptr,len(data)) == len(data), (trace[-10:],stopped)
     assert bytes(u.mem_read(ptr,len(data)))==data
 print("EasyFlash save, read, power-cycle and reload OK")
+
+# Use the same simulated NOR across the scheduler startup test below.
+override = bytes.fromhex("02aabbccddee")
+u.mem_write(ptr, override)
+fail_write = True
+assert run("WiFI_SetMacAddress", ptr) == 0 and "rda5981_write_flash" in trace
+fail_write = False
+assert run("WiFI_SetMacAddress", ptr) == 1 and "rda5981_write_flash" in trace
+assert run("WiFI_SetMacAddress", ptr) == 1 and "rda5981_write_flash" not in trace
+
 start()
 run("vPortInitialiseBlocks")
 assert "_sbrk" not in s and "_sbrk_r" not in s
@@ -507,7 +518,13 @@ assert stopped in ("rda_msleep","vTaskDelay"),trace[-12:]
 assert "maclib_init" in trace and "netif_add" in trace and "sys_thread_new" in trace
 assert rd(s["uxCurrentNumberOfTasks"])==7,rd(s["uxCurrentNumberOfTasks"])
 assert rd(s["rda_lwip_tcpip_inited"])==0
-print("STA netif and 7 task contexts allocated, simulated TCP/IP ack and radio init")
+assert trace.index("HAL_RDA5981_LoadMac") < trace.index("rda59xx_wifi_init")
+for mode, expected in ((0, override), (1, b"\x06" + override[1:])):
+    run("rda59xx_get_macaddr", 0x20000000, mode)
+    assert u.mem_read(0x20000000, 6) == expected
+run("WiFI_GetMacAddress", 0x20000000)
+assert u.mem_read(0x20000000, 6) == override
+print("STA and AP MAC override loaded before Wi-Fi, 7 task contexts, simulated radio init")
 
 # Exercise the linked vendor AP getter with a simulated station and changing
 # signed samples in the Wi-Fi library's bss_info. Verify fallback and STA gating.
@@ -1229,7 +1246,7 @@ def delayed_wake(uc, addr, size, name):
     uc.reg_write(UC_ARM_REG_R0, 0)
     uc.reg_write(UC_ARM_REG_PC, 0x18004001 if len(samples) == 3 else uc.reg_read(UC_ARM_REG_LR))
 
-for name in ("rda59xx_wifi_init", "Main_Init", "xTaskDelayUntil", "Main_OnEverySecond"):
+for name in ("HAL_RDA5981_LoadMac", "rda59xx_wifi_init", "Main_Init", "xTaskDelayUntil", "Main_OnEverySecond"):
     u.hook_add(UC_HOOK_CODE, delayed_wake, name, begin=s[name], end=s[name])
 run("obk_task", 0)
 assert samples == [3500, 4500, 5500], samples

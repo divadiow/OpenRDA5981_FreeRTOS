@@ -323,7 +323,7 @@ class Board:
             self.run(s[name] | 1, BASE + APP)
 
         def request(packet, status):
-            # Run an ALT HTTP client from recv through close. Stop immediately
+            # Run a FreeRTOS HTTP client from recv through close. Stop immediately
             # before it suspends itself for the server to reclaim its task.
             incoming.extend(packet)
             outgoing.clear()
@@ -404,7 +404,7 @@ class Board:
         if "uxCriticalNesting" in s:
             assert self.events[-1] == (2, OTA)
         self.low, self.high = ENV, 0xFE000
-        # Run the scheduled reboot path on ALT. The Wi-Fi daemon isn't
+        # Run the scheduled reboot path on FreeRTOS. The Wi-Fi daemon isn't
         # serviced here, so an indefinite disconnect wait would stall reset.
         if client:
             call("Main_OnEverySecond")
@@ -473,7 +473,8 @@ def check_persistence(rom, alt):
     flash = bytearray(b"\xff" * 0x100000)
     flash[BOOT:BOOT + len(alt.serial)] = alt.serial
     flash[0xFF000:] = bytes(range(256)) * 16
-    struct.pack_into("<I8s6s", flash, 0xFF000, 1, b"RDA5981", bytes.fromhex("021122334455"))
+    factory = bytes.fromhex("021122334455")
+    struct.pack_into("<I8s6s", flash, 0xFF000, 0x3C001, b"RDA5981", factory)
     s = alt.symbols
     arg = 0x20000000
 
@@ -609,25 +610,77 @@ def check_persistence(rom, alt):
         assert cold.cpu.mem_read(s["flash_vars"], 64) == struct.pack("<HH", 13, 13) + mbed[4:]
     print("Late EasyFlash init recovers the boot count exactly once")
 
-    board.initial = board.flash()
-    board.low, board.high = 0xFF000, 0x100000
+    # No MAC change may erase the factory sector, even transiently.
+    # The simulated SPI controller only permits EasyFlash writes here.
+    def next_boot(image, expected):
+        cold = start(image)
+        call(cold, "obk_task", 0, stop="rda59xx_wifi_init")
+        assert cold.cpu.mem_read(s["macaddr"], 6) == expected
+        assert call(cold, "rda5981_flash_read_mac_addr", buf) == 0
+        assert cold.cpu.mem_read(buf, 6) == factory
+        # The RF/PHY tables occupy the last 848 bytes of the vendor record.
+        offset = 0xFF000 + 384
+        for bit, length in enumerate((40, 248, 72, 488), start=14):
+            cold.cpu.reg_write(UC_ARM_REG_R0 + 1, length)
+            cold.cpu.reg_write(UC_ARM_REG_R0 + 2, 1 << bit)
+            assert call(cold, "rda5981_read_sys_data", buf) == 0
+            assert cold.cpu.mem_read(buf, length) == flash[offset:offset + length]
+            offset += length
+        assert cold.flash()[0xFF000:] == flash[0xFF000:]
+        return cold
+
     mac = bytes.fromhex("024455667788")
+    board = next_boot(board.flash(), factory)
+    board.events.clear()
     assert call(board, "HAL_RDA5981_TryLockOTA") == 1
     assert call(board, "WiFI_SetMacAddress", mac) == 0
     call(board, "HAL_RDA5981_UnlockOTA")
-    board.drop = True
-    assert call(board, "WiFI_SetMacAddress", mac) == 1 and not board.drop
-    flash[0xFF00C:0xFF012] = mac
-    assert board.flash()[0xFF000:] == flash[0xFF000:]
-    board.events.clear()
+    for invalid in (0, bytes(6), b"\xff" * 6, b"\x01" + mac[1:]):
+        assert call(board, "WiFI_SetMacAddress", invalid) == 0
+    assert not board.events
+    assert call(board, "WiFI_SetMacAddress", mac) == 1 and board.events
+    # The running STA keeps its address until the next boot.
+    call(board, "WiFI_GetMacAddress", buf)
+    assert board.cpu.mem_read(buf, 6) == factory
+    board = next_boot(board.flash(), mac)
     assert call(board, "WiFI_SetMacAddress", mac) == 1 and not board.events
-    print("Concurrent settings edit, failed save retry and MAC sector preservation OK")
+    board.drop = True
+    assert call(board, "WiFI_SetMacAddress", bytes.fromhex("02aabbccddee")) == 0
+    assert not board.drop
+    board = next_boot(board.flash(), mac)
+    assert b"snapshot-two" in reload(board.flash())
+
+    # A truncated, oversized or multicast key must fall back to sysdata.
+    for invalid in (mac[:-1], mac + b"x", b"\x01" + mac[1:], bytes(6)):
+        board.cpu.mem_write(buf, invalid)
+        board.cpu.reg_write(UC_ARM_REG_R0 + 1, buf)
+        board.cpu.reg_write(UC_ARM_REG_R0 + 2, len(invalid))
+        assert call(board, "ef_set_env_blob", b"RdaMac") == 0
+        next_boot(board.flash(), factory)
+
+    # Blank modules keep a locally generated unicast address across boots.
+    blank = flash.copy()
+    blank[0xFF000:] = b"\xff" * 4096
+    cold = start(blank)
+    call(cold, "obk_task", 0, stop="rda59xx_wifi_init")
+    generated = bytes(cold.cpu.mem_read(s["macaddr"], 6))
+    assert generated[0] & 3 == 2
+    cold = start(cold.flash())
+    # Model different startup entropy on the second boot.
+    cold.cpu.mem_write(s["macaddr"], generated[:5] + bytes([generated[5] ^ 1]))
+    call(cold, "obk_task", 0, stop="rda59xx_wifi_init")
+    assert cold.cpu.mem_read(s["macaddr"], 6) == generated and not cold.events
+    assert cold.flash()[0xFF000:] == blank[0xFF000:]
+    print("Concurrent saves, MAC override, invalid keys, blank chip, missed writes and factory retention OK")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("rom", "mbed", "freertos"):
-        parser.add_argument(name, type=Path)
+    parser.add_argument("rom", type=Path)
+    parser.add_argument("previous", type=Path, help="Mbed or earlier FreeRTOS serial image")
+    parser.add_argument("current", type=Path, help="current FreeRTOS serial image")
+    parser.add_argument("--source-elf", type=Path, help="previous ELF, defaults to previous image with .elf suffix")
+    parser.add_argument("--target-elf", type=Path, default=Path(__file__).resolve().parents[1] / "bin/app.elf")
     parser.add_argument(
         "--extended",
         action="store_true",
@@ -638,20 +691,24 @@ def main():
         parser.error("Assertions are required, run without -O")
     rom = args.rom.read_bytes()
     assert hashlib.sha256(rom).hexdigest() == ROM_HASH, "Expected the 64 KiB revision 4 RDA5981 ROM"
-    mbed = Firmware("Mbed", args.mbed, Path("sdk/OpenRDA5981/.build/OpenBeken.elf"))
-    alt = Firmware("FreeRTOS", args.freertos, Path("sdk/OpenRDA5981_FreeRTOS/bin/app.elf"))
-    assert mbed.serial[: HEADER - BOOT] == alt.serial[: HEADER - BOOT]
+    previous = Firmware("Mbed", args.previous, args.source_elf or args.previous.with_suffix(".elf"))
+    if "uxCriticalNesting" in previous.symbols:
+        previous.name = "previous FreeRTOS"
+    current = Firmware("FreeRTOS", args.current, args.target_elf)
+    assert "uxCriticalNesting" in current.symbols
+    assert previous.serial[: HEADER - BOOT] == current.serial[: HEADER - BOOT]
+    assert previous.raw != current.raw, "Round trip requires two different firmware images"
     if args.extended:
-        check_persistence(rom, alt)
+        check_persistence(rom, current)
     # Guard partition table and system data with a non-blank pattern.
-    # EasyFlash starts erased and is populated by Mbed.
+    # EasyFlash starts erased and is populated by the previous firmware.
     flash = bytearray(bytes(range(256)) * 4096)
     flash[BOOT:0xFE000] = b"\xff" * (0xFE000 - BOOT)
-    flash[BOOT : BOOT + len(mbed.serial)] = mbed.serial
+    flash[BOOT : BOOT + len(previous.serial)] = previous.serial
     board = Board(rom, bytes(flash))
-    board.boot(mbed)
+    board.boot(previous)
     cfg = None
-    for source, target in [(mbed, alt), (alt, mbed)]:
+    for source, target in [(previous, current), (current, previous)]:
         staged, cfg = board.application(source, target.image, cfg)
         loader = Board(rom, staged)
         installed = loader.boot(target, install=True)
@@ -666,12 +723,12 @@ def main():
                 recovered = Board(rom, loader.snapshots[point])
                 result = recovered.boot(target, install=point != HEADER, cleanup=point == HEADER)
                 assert result == installed
-            if source is mbed:
+            if source is previous:
                 check_limit(rom, source, target, staged)
         board = Board(rom, installed)
         board.boot(target)
-    board.application(mbed, None, cfg)
-    print("Mbed -> FreeRTOS -> Mbed OK")
+    board.application(previous, None, cfg)
+    print(previous.name, "-> FreeRTOS ->", previous.name, "OK")
 
 
 if __name__ == "__main__":
