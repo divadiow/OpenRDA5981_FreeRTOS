@@ -561,20 +561,18 @@ void vPortGetHeapStats( HeapStats_t * pxHeapStats )
             pxBlock = pxBlock->pxNextFreeBlock;
         }
     }
-    ( void ) xTaskResumeAll();
-
+    /* Keep the free list and the counters in the same snapshot. */
     pxHeapStats->xSizeOfLargestFreeBlockInBytes = xMaxSize;
     pxHeapStats->xSizeOfSmallestFreeBlockInBytes = ( xBlocks == 0 ) ? 0 : xMinSize;
     pxHeapStats->xNumberOfFreeBlocks = xBlocks;
 
-    taskENTER_CRITICAL();
     {
         pxHeapStats->xAvailableHeapSpaceInBytes = xFreeBytesRemaining;
         pxHeapStats->xNumberOfSuccessfulAllocations = xNumberOfSuccessfulAllocations;
         pxHeapStats->xNumberOfSuccessfulFrees = xNumberOfSuccessfulFrees;
         pxHeapStats->xMinimumEverFreeBytesRemaining = xMinimumEverFreeBytesRemaining;
     }
-    taskEXIT_CRITICAL();
+    ( void ) xTaskResumeAll();
 }
 
 #if ( configSUPPORT_HEAP_REALLOC == 1 )
