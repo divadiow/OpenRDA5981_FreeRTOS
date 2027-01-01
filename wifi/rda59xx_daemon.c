@@ -51,6 +51,7 @@ unsigned char g_airkiss_connect_flag = 0;
 static rda59xx_sta_info r_sta_info;
 static rda59xx_bss_info r_bss_info;
 static rda59xx_ap_info r_ap_info;
+static volatile bool ap_pending;
 static void notify_none(WIFI_EVENT evt, void *arg) {}
 static wifi_event_cb_t wifi_event_cb = notify_none;
 sys_sem_t lwip_sta_netif_linked;
@@ -216,6 +217,24 @@ static r_s32 rda59xx_sta_disconnect_internal()
     return res;
 }
 
+static void disconnect_station(void)
+{
+    if (!(module_state & STATE_STA)) return;
+    module_state &= ~STATE_STA;
+    r_memset(&r_bss_info, 0, sizeof(r_bss_info));
+    /* Notify before waiting for WLAND so a lost link cannot leave the
+     * ping watchdog armed. OpenBeken owns the reconnect timer. */
+    wifi_event_cb(EVENT_STA_DISCONNECTTED, NULL);
+    rda59xx_sta_disconnect_internal();
+    r_memset(&r_sta_info, 0, sizeof(r_sta_info));
+}
+
+r_s32 rda59xx_request_disconnect(void)
+{
+    rda_msg msg = { .type = DAEMON_STA_DISCONNECT, .arg1 = DISCONNECT_ACTIVE };
+    return rda_queue_send(daemon_queue, (r_u32)&msg, 0);
+}
+
 r_s32 rda59xx_sta_disconnect()
 {
     rda_msg msg;
@@ -234,6 +253,7 @@ static bool wait_sta_address(void)
     bool expired = false;
 
     for (;;) {
+        if (ap_pending) return false;
         /* A status event is only a hint. Check again even on timeout. */
         LOCK_TCPIP_CORE();
         bool ready = netif_is_link_up(&lwip_sta_netif) &&
@@ -278,6 +298,7 @@ static r_s32 rda59xx_sta_connect_internal(rda59xx_sta_info *sta_info)
     r_scan_info.SSID_len = r_strlen(r_sta_info.ssid);
     rda59xx_del_scan_all_result();
     while (scan_times++ < SCAN_TIMES) {
+        if (ap_pending) return ERR_CONNECTION;
         WIFISTACK_PRINT("scan_times=%d\r\n",scan_times);
         scan_res = rda59xx_scan_internal(&r_scan_info);
         index = rda59xx_get_scan_result_special(&ap, r_sta_info.ssid, r_sta_info.bssid, r_sta_info.channel);
@@ -294,6 +315,7 @@ static r_s32 rda59xx_sta_connect_internal(rda59xx_sta_info *sta_info)
     }
     //connect
     while(1){
+        if (ap_pending) return ERR_CONNECTION;
         /* Keep both callback handles valid across disconnects. Clear old
          * events before issuing the new command (lwIP timeout 0 is infinite). */
         xSemaphoreTake(lwip_sta_netif_linked.sem, 0);
@@ -362,6 +384,7 @@ reconn:
             break;
         }else{
             rda59xx_sta_disconnect_internal();
+            if (ap_pending) return ERR_CONNECTION;
             if(++reconn > RECONN_TIMES){
                 WIFISTACK_PRINT("reconn times=%d\r\n",reconn);
                 //r_memset(&r_sta_info, 0, sizeof(rda59xx_sta_info));
@@ -412,25 +435,52 @@ static r_s32 rda59xx_ap_enable_internal(rda59xx_ap_info *ap_info)
     r_memcpy(&r_ap_info, ap_info, sizeof(rda59xx_ap_info));
     res = rda59xx_ap_init(&lwip_ap_netif);
     if (res != R_NOERR) return res;
-    netifapi_netif_set_addr(&lwip_ap_netif, (ip_addr_t *)&(r_ap_info.ip), (ip_addr_t *)&(r_ap_info.netmask), (ip_addr_t *)&(r_ap_info.gateway));
+    if (netifapi_netif_set_addr(&lwip_ap_netif, (ip_addr_t *)&r_ap_info.ip,
+                                (ip_addr_t *)&r_ap_info.netmask, (ip_addr_t *)&r_ap_info.gateway) != ERR_OK)
+        return ERR_DEVICE;
+    xSemaphoreTake(lwip_ap_netif_linked.sem, 0);
 
     msg.type = RDA59XX_WLAND_AP_START;
     msg.arg1 = (r_u32)&r_ap_info;
-    rda_queue_send(wland_queue, (r_u32)&msg, RDA_WAIT_FOREVER);
+    if (rda_queue_send(wland_queue, (r_u32)&msg, 1000) != R_NOERR)
+        return ERR_SEND_MSG;
 
     if (!netif_is_link_up(&lwip_ap_netif)) {
-        res = sys_arch_sem_wait(&lwip_ap_netif_linked, 6000);
-        if (res == SYS_ARCH_TIMEOUT) {
-            WIFISTACK_PRINT("SYS_ARCH_TIMEOUT,ret ERR_CONNECTION = -4\r\n");
+        sys_arch_sem_wait(&lwip_ap_netif_linked, 6000);
+        if (!netif_is_link_up(&lwip_ap_netif)) {
+            WIFISTACK_PRINT("AP link did not come up\r\n");
             return ERR_CONNECTION;
         }
     }
-    netifapi_netif_set_up(&lwip_ap_netif);
+    if (netifapi_netif_set_up(&lwip_ap_netif) != ERR_OK) return ERR_DEVICE;
     LOCK_TCPIP_CORE();
     dhcps_set_addr_pool(1, (ip_addr_t *)&(r_ap_info.dhcps), (ip_addr_t *)&(r_ap_info.dhcpe));
     dhcps_init(&lwip_ap_netif);
     UNLOCK_TCPIP_CORE();
 
+    return R_NOERR;
+}
+
+/* OpenBeken cannot wait for association or DHCP in the watchdog task.
+ * A zero arg3 means completion is reported by event, not by semaphore. */
+r_s32 rda59xx_request_ap(const rda59xx_ap_info *info)
+{
+    static rda59xx_ap_info pending;
+    rda_msg msg = { .type = DAEMON_AP_ENABLE, .arg1 = (r_u32)&pending };
+    taskENTER_CRITICAL();
+    if (ap_pending) {
+        taskEXIT_CRITICAL();
+        return R_NOERR;
+    }
+    pending = *info;
+    ap_pending = true;
+    if (rda_queue_send(daemon_queue, (r_u32)&msg, 0) != R_NOERR) {
+        ap_pending = false;
+        taskEXIT_CRITICAL();
+        return ERR_SEND_MSG;
+    }
+    taskEXIT_CRITICAL();
+    sys_sem_signal(&lwip_sta_netif_has_addr);
     return R_NOERR;
 }
 
@@ -569,18 +619,10 @@ static r_void rda59xx_daemon(r_void *arg)
                 break;
             case DAEMON_STA_CONNECT:
                 WIFISTACK_PRINT("DAEMON_STA_CONNECT!\r\n");
-                if(module_state & STATE_STA){
-                    WIFISTACK_PRINT("STA has been connected!\r\n");
+                if (ap_pending || (module_state & (STATE_AP | STATE_STA))) {
                     rda_sem_release((r_void *)msg.arg3);
                     break;
                 }
-/*
-                if(module_state & STATE_AP){
-                    rda59xx_ap_disable_internal();
-                    module_state &= ~(STATE_AP);
-                    r_memset(&r_ap_info, 0, sizeof(rda59xx_ap_info));
-                }
-*/
                 res = rda59xx_sta_connect_internal((rda59xx_sta_info*)msg.arg1);
                 if(res == R_NOERR)
                     module_state |= STATE_STA;
@@ -591,28 +633,22 @@ static r_void rda59xx_daemon(r_void *arg)
             case DAEMON_STA_DISCONNECT:
                 WIFISTACK_PRINT("DAEMON_STA_DISCONNECT (%s)\r\n",
                                 msg.arg1 == DISCONNECT_ACTIVE ? "active" : "passive");
-                if (module_state & STATE_STA) {
-                    module_state &= ~STATE_STA;
-                    r_memset(&r_bss_info, 0, sizeof(r_bss_info));
-                    /* OpenBeken owns the retry timer. Notify before waiting on
-                     * WLAND so a lost link cannot leave the ping watchdog armed. */
-                    wifi_event_cb(EVENT_STA_DISCONNECTTED, NULL);
-                    rda59xx_sta_disconnect_internal();
-                    r_memset(&r_sta_info, 0, sizeof(r_sta_info));
-                }
-                if (msg.arg1 == DISCONNECT_ACTIVE)
+                disconnect_station();
+                if (msg.arg1 == DISCONNECT_ACTIVE && msg.arg3)
                     rda_sem_release((r_void *)msg.arg3);
                 break;
             case DAEMON_AP_ENABLE:
                 WIFISTACK_PRINT("DAEMON_AP_ENABLE!\r\n");
-                if(module_state & STATE_AP){
-                    WIFISTACK_PRINT("AP has been started!\r\n");
+                if (!msg.arg3) disconnect_station();
+                if (!(module_state & STATE_AP) &&
+                    rda59xx_ap_enable_internal((rda59xx_ap_info*)msg.arg1) == R_NOERR)
+                    module_state |= STATE_AP;
+                if (msg.arg3) {
                     rda_sem_release((r_void *)msg.arg3);
-                    break;
+                } else {
+                    ap_pending = false;
+                    wifi_event_cb((module_state & STATE_AP) ? EVENT_AP_STARTED : EVENT_AP_START_FAIL, NULL);
                 }
-                res = rda59xx_ap_enable_internal((rda59xx_ap_info*)msg.arg1);
-                if (res == R_NOERR) module_state |= STATE_AP;
-                rda_sem_release((r_void *)msg.arg3);
                 break;
             case DAEMON_AP_DISABLE:
                 WIFISTACK_PRINT("DAEMON_AP_DISABLE!\r\n");
