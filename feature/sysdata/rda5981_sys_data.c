@@ -4,6 +4,8 @@
 #include "rda5981_sys_data.h"
 #include "rda_def.h"
 #include "rda_flash.h"
+#include "FreeRTOS.h"
+#include "task.h"
 
 static r_u32 sys_data_location = 0x180FF000;
 
@@ -12,8 +14,67 @@ static r_u32 sys_data_location = 0x180FF000;
  */
 rda5981_sys_data_t rda5981_sys_data;
 r_u8 read_flag = 0;
+
+/* The vendor structure covers only part of the final erase sector. Keep
+ * the rest intact, including fields this SDK version doesn't understand. */
+static int write_mac(const r_u8 *mac)
+{
+    static bool busy;
+    r_u32 check[64];
+    int result = -1;
+
+    taskENTER_CRITICAL();
+    bool acquired = !busy;
+    busy = true;
+    taskEXIT_CRITICAL();
+    if (!acquired)
+        return -1;
+
+    char *sector = pvPortMalloc(SECTOR_SIZE);
+    if (!sector || rda5981_read_flash(sys_data_location, sector, SECTOR_SIZE))
+        goto done;
+    rda5981_sys_data_t *record = (void *)sector;
+    if ((record->flag & RDA5981_SYS_DATA_FLAG_UNINITIALIZED) ||
+        memcmp(record->rda5981_flag, RDA5981_FLAG_FLAG, sizeof(record->rda5981_flag))) {
+        record->flag = 0;
+        memcpy(record->rda5981_flag, RDA5981_FLAG_FLAG, sizeof(record->rda5981_flag));
+    } else if ((record->flag & RDA5981_SYS_DATA_FLAG_MAC) &&
+               !memcmp(record->mac_addr, mac, sizeof(record->mac_addr))) {
+        result = 0;
+        goto done;
+    }
+    record->flag |= RDA5981_SYS_DATA_FLAG_MAC;
+    memcpy(record->mac_addr, mac, sizeof(record->mac_addr));
+    if (rda5981_erase_flash(sys_data_location, SECTOR_SIZE))
+        goto done;
+
+    result = 0;
+    for (unsigned i = 0; i < SECTOR_SIZE; i += sizeof(check)) {
+        /* Retry a missed page once, then finish restoring all other pages. */
+        for (unsigned attempt = 0; attempt < 2; ++attempt) {
+            if (!rda5981_write_flash(sys_data_location + i, sector + i, sizeof(check)) &&
+                !rda5981_read_flash(sys_data_location + i, (char *)check, sizeof(check)) &&
+                !memcmp(check, sector + i, sizeof(check)))
+                break;
+            if (attempt) result = -1;
+        }
+    }
+    if (!result)
+        memcpy(&rda5981_sys_data, record, sizeof(*record));
+    read_flag = result == 0;
+done:
+    vPortFree(sector);
+    taskENTER_CRITICAL();
+    busy = false;
+    taskEXIT_CRITICAL();
+    return result;
+}
+
 r_s32 rda5981_write_sys_data(r_u8 *data, r_u16 len, r_u32 flag)
 {
+    if (flag == RDA5981_SYS_DATA_FLAG_MAC)
+        return data && len == sizeof(rda5981_sys_data.mac_addr) ? write_mac(data) : -1;
+
     //WLAND_DBG(INFO, "Enter, flag:0x%x\r\n", flag);
 
     if (!read_flag) {
@@ -37,10 +98,6 @@ r_s32 rda5981_write_sys_data(r_u8 *data, r_u16 len, r_u32 flag)
     case RDA5981_SYS_DATA_FLAG_STA:
         memcpy(&rda5981_sys_data.sta_data, data,
             min(sizeof(rda5981_sys_data.sta_data), len));
-        break;
-    case RDA5981_SYS_DATA_FLAG_MAC:
-        memcpy(rda5981_sys_data.mac_addr, data,
-            min(sizeof(rda5981_sys_data.mac_addr), len));
         break;
     case RDA5981_SYS_DATA_FLAG_PMK:
         memcpy(rda5981_sys_data.pmk, data,
