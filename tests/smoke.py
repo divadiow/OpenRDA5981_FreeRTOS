@@ -720,6 +720,25 @@ def command(line):
 def flag(name):
     return u.mem_read(s[name], 1)[0]
 
+# A short-lived task must release even the decimal conversion cache.
+run("vTaskSwitchContext")
+parent, state = rd(s["pxCurrentTCB"]), rd(s["_impure_ptr"])
+before = rd(s["xFreeBytesRemaining"])
+wr(0x11fff0, 30)  # priority and returned task handle on the caller's stack
+wr(0x11fff4, 0x20001600)
+assert run("xTaskCreate", s["tcp_client_thread"] | 1, 0, 1024, 0) == 1
+worker = rd(0x20001600)
+run("vTaskSwitchContext")
+assert rd(s["pxCurrentTCB"]) == worker and rd(s["_impure_ptr"]) != state
+u.mem_write(0x20000000, b"0.123456789012345678\0")
+run("atof", 0x20000000)
+run("vTaskSuspend", 0)
+run("vTaskSwitchContext")
+assert rd(s["pxCurrentTCB"]) == parent and rd(s["_impure_ptr"]) == state
+run("vTaskDelete", worker)
+assert rd(s["xFreeBytesRemaining"]) == before
+print("Per-task newlib state and decimal cache reclaimed")
+
 # Exercise the web worker against short reads and the real REST dispatch.
 def web_checks():
     incoming, outgoing = bytearray(), bytearray()
@@ -765,6 +784,21 @@ def web_checks():
         assert b"Settings unchanged" in get(b"cfg_ip?IP=192.168.1.48" + fields[:-1] + bad)
     assert b'value="192.168.1.47"' in get(b"cfg_ip")
     assert b'Saved.' in get(b"cfg_ip?IP=0.0.0.0" + fields)
+    def post(path, body):
+        return request(b"POST /api/" + path + b" HTTP/1.1\r\nHost: test\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+    import json
+    reply = post(b"cmnd", b"SetChannel 4 456")
+    assert "res" in json.loads(reply.split(b"\r\n\r\n", 1)[1])
+    before = run("PIN_GetPinChannelForPinIndex", 0)
+    assert post(b"pins", b'{"extra":{"channels":[12]}}').startswith(b"HTTP/1.1 200")
+    assert post(b"pins", b'{"channels":[12],"roles":[0,7]}').startswith(b"HTTP/1.1 400")
+    for bad in (b"r0=foo", b"r0=64", b"e0=-1"):
+        assert b"No changes applied" in get(b"cfg_pins?0=7&" + bad)
+    assert run("PIN_GetPinChannelForPinIndex", 0) == before
+    assert run("PIN_GetPinRoleForPinIndex", 0) == 0
+    assert command(b"SetPinChannel IO3 7") == 0 and run("PIN_GetPinChannelForPinIndex", 3) == 7
+    assert command(b"SetPinChannel IO3 1 64") == 4 and run("PIN_GetPinChannelForPinIndex", 3) == 7
+    assert command(b"SetPinChannel IO3 0") == 0
     for h in hooks:
         u.hook_del(h)
     print("HTTP split headers, EOF, backup range and static IP form OK")
