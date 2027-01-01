@@ -580,8 +580,8 @@ for active, uptime, delay in [(False, 379, 15), (True, 379, 15), (False, 12, 5)]
     wr(s["g_secondsElapsed"], uptime)
     wr(s["g_timeSinceLastPingReply"], 293)
     if active:
-        ack = run("CMD_Disconnect", 0, 0, 0, 0, stop=["rda_sem_wait"])
-        assert stopped == "rda_sem_wait"
+        run("CMD_Disconnect", 0, 0, 0, 0, stop=["rda_sem_wait"])
+        assert not stopped and "rda_queue_send" in trace
     else:
         u.mem_write(msg, struct.pack("<4I", 2, 2, 0, 0))  # DISCONNECT_PASSIVE
         assert run("rda_queue_send", daemon, msg, 0) == 0
@@ -590,9 +590,6 @@ for active, uptime, delay in [(False, 379, 15), (True, 379, 15), (False, 12, 5)]
     assert rd(s["module_state"]) == 1 and rd(s["g_bHasWiFiConnected"]) == 0
     assert rd(s["g_timeSinceLastPingReply"]) == 0xffffffff and rd(s["g_connectToWiFi"]) == delay
     assert run("rda_queue_recv", daemon, msg, 0) != 0  # no SDK retry
-    if active:
-        assert run("rda_sem_wait", ack, 0) == 0
-        run("rda_sem_delete", ack)
 print("Passive link loss and Disconnect command clear Wi-Fi, reset ping and schedule one OBK retry")
 
 # Keep the linked STA state machine and lwIP netif. Simulate radio commands
@@ -651,6 +648,22 @@ for events, expected, status in [
     assert run("rda_queue_recv", daemon, msg, 0) != 0
     assert run("rda_sem_wait", ack, 0) == 0
     run("rda_sem_delete", ack)
+    if success:
+        # Deliver a lease loss and renewal through the linked netif callback.
+        messages = 1
+        for addr, expected_ip in [(0, b"0.0.0.0"), (0x6301a8c0, b"192.168.1.99")]:
+            wr(msg, addr)
+            wr(msg + 4, 0x00ffffff)
+            wr(msg + 8, 0x0101a8c0)
+            run("netifapi_netif_set_addr", sta, msg, msg + 4, msg + 8)
+            assert "rda59xx_sta_address_changed" in trace
+            run("rda59xx_daemon", 0)
+            assert not stopped and "Main_OnWiFiStatusChange" in trace
+            assert rd(s["module_state"]) == 5 and rd(s["g_connectToWiFi"]) == 0
+            assert rd(s["g_bHasWiFiConnected"]) == bool(addr)
+            assert bytes(u.mem_read(run("HAL_GetMyIPString"), 16)).split(b"\0")[0] == expected_ip
+        assert run("rda_queue_recv", daemon, msg, 0) != 0
+print("STA IPv4 loss and renewal without radio reconnect OK")
 print("STA stale event, late IPv4, timeout boundary, DHCP and association retries OK")
 
 # Exercise the normal OBK boot path and scheduled commands on a fresh CPU.
@@ -711,6 +724,75 @@ messages = 1
 run("HAL_WiFi_SetupStatusCallback", s["Main_OnWiFiStatusChange"] | 1)
 u.hook_add(UC_HOOK_CODE, daemon_step, "rda_queue_recv", begin=s["rda_queue_recv"], end=s["rda_queue_recv"])
 u.hook_add(UC_HOOK_CODE, power_request, begin=wid_fn, end=wid_fn)
+# Check raw API lock ownership in the real application call paths.
+core_depth = 0
+protected = set()
+def core_call(uc, addr, size, name):
+    global core_depth
+    if name in ("sys_mutex_lock", "sys_mutex_unlock"):
+        if reg() == s["lock_tcpip_core"]:
+            core_depth += 1 if name == "sys_mutex_lock" else -1
+    else:
+        assert core_depth > 0, (name, trace[-16:])
+        protected.add(name)
+        if name == "mqtt_client_connect":  # don't put a connection on the wire
+            uc.reg_write(UC_ARM_REG_R0, 0xffffffff)
+            uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
+
+for name in ("sys_mutex_lock", "sys_mutex_unlock", "dns_gethostbyname_addrtype",
+             "mqtt_client_connect", "raw_new", "dhcps_init"):
+    u.hook_add(UC_HOOK_CODE, core_call, name, begin=s[name], end=s[name])
+u.mem_write(msg, b"192.168.1.1\0")
+run("Main_SetupPingWatchDog", msg)
+run("CFG_SetMQTTHost", msg)
+wr(s["g_bHasWiFiConnected"], 1)
+wr(s["mqtt_loopsWithDisconnected"], 999)
+run("MQTT_RunEverySecondUpdate")
+assert not stopped and not core_depth and protected == {"raw_new", "dns_gethostbyname_addrtype", "mqtt_client_connect"}, (protected, trace[-25:])
+u.mem_write(msg, b"\0")
+run("CFG_SetMQTTHost", msg)
+wr(s["g_bHasWiFiConnected"], 0)
+
+# An AP request behind a station message must keep feeding the watchdog.
+# Deliver a timeout, then confirm the automatically retried AP.
+daemon = rd(s["daemon_queue"])
+ack = run("rda59xx_sta_connect", s["station"], stop=["rda_sem_wait"])
+assert stopped == "rda_sem_wait" and command(b"OpenAP") == 0
+def ap_tick():
+    for _ in range(5):
+        run("Main_OnEverySecond", stop=["rda_sem_wait"])
+        assert not stopped and "HAL_Run_WDT" in trace
+    assert not run("Main_IsOpenAccessPointMode")
+
+ap_tick()
+run("rda59xx_daemon", 0)
+assert "rda59xx_scan_internal" not in trace and not stopped
+assert run("rda_sem_wait", ack, 0) == 0
+run("rda_sem_delete", ack)
+radio_pause = []
+def ap_radio(uc, addr, size, name):
+    if name == "rda_queue_send" and reg() == daemon:
+        return
+    if name == "sys_arch_sem_wait":
+        assert reg() == s["lwip_ap_netif_linked"]
+        radio_pause.append(reg(1))
+    uc.reg_write(UC_ARM_REG_R0, 0xffffffff if name == "sys_arch_sem_wait" else 0)
+    uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
+
+radio_hooks = [u.hook_add(UC_HOOK_CODE, ap_radio, name, begin=s[name], end=s[name])
+               for name in ("rda_queue_send", "sys_arch_sem_wait", "rda59xx_low_level_output")]
+run("rda59xx_daemon", 0)
+assert not stopped and radio_pause == [6000] and rd(s["g_openAP"]) == 5
+assert not run("Main_IsOpenAccessPointMode")
+ap_tick()
+run("netif_set_link_up", s["lwip_ap_netif"])
+run("rda59xx_daemon", 0)
+assert not stopped and "dhcps_init" in protected and not core_depth
+assert run("Main_IsOpenAccessPointMode") and not rd(s["g_bHasWiFiConnected"])
+assert rd(s["g_connectToWiFi"]) == 0
+for h in radio_hooks:
+    u.hook_del(h)
+print("MQTT, DNS, ping and DHCP server locks, nonblocking OpenAP and retry OK")
 assert command(b"PowerSave_WFI 1") == 0
 for state, cmd, ps_error, expected, active in [
     (33, b"PowerSave", 0, [], 0),  # AP only
@@ -732,9 +814,6 @@ assert command(b"PowerSave 1") == 5 and not flag("g_powersave")
 # timer advances only for the successful case. Nothing here models RF power.
 for bad in (b"0", b"-1", b"42949673", b"4294967297", b"1x", b"2 3"):
     assert command(b"DeepSleep " + bad) == 4, bad
-
-# This single-task harness cannot service the delayed setup AP request.
-wr(s["g_openAP"], 0)
 
 # Mirror GPIO direction bit-band writes into DIR. The wake selector must
 # match a live input, even when its role is absent from the button map.
