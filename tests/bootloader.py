@@ -443,6 +443,100 @@ def check_limit(rom, source, target, staged):
         Board(rom, bytes(data)).boot(target if n == LIMIT else source, install=n == LIMIT)
 
 
+def check_persistence(rom, alt):
+    """Run real saves and read them back on a fresh CPU with only NOR retained."""
+    class StorageBoard(Board):
+        drop = False
+
+        def spi(self, u, addr, size, value, data):
+            if self.drop and addr == 0 and value & 255 == 2:
+                self.drop = self.wel = False
+                self.fifo.clear()
+                return
+            super().spi(u, addr, size, value, data)
+
+    flash = bytearray(b"\xff" * 0x100000)
+    flash[BOOT:BOOT + len(alt.serial)] = alt.serial
+    flash[0xFF000:] = bytes(range(256)) * 16
+    struct.pack_into("<I8s6s", flash, 0xFF000, 1, b"RDA5981", bytes.fromhex("021122334455"))
+    s = alt.symbols
+    arg = 0x20000000
+
+    def start(image):
+        board = StorageBoard(rom, bytes(image))
+        board.boot(alt)
+        board.cpu.mem_map(arg, 0x4000)
+        board.low, board.high = ENV, 0xFE000
+        for symbol in ("addLogAdv", "vTaskDelay"):
+            board.cpu.hook_add(UC_HOOK_CODE, lambda u, *args: u.reg_write(
+                UC_ARM_REG_PC, u.reg_read(UC_ARM_REG_LR)), begin=s[symbol], end=s[symbol])
+        return board
+
+    def call(board, name, value=b"", stop=None):
+        u = board.cpu
+        u.mem_write(arg, value + b"\0")
+        u.reg_write(UC_ARM_REG_R0, arg)
+        u.reg_write(UC_ARM_REG_SP, arg + (0x2000 if value else 0x4000))
+        u.reg_write(UC_ARM_REG_LR, BASE + APP + 1)
+        board.run(s[name] | 1, s[stop] if stop else BASE + APP)
+        return u.reg_read(UC_ARM_REG_R0)
+
+    def reload(image):
+        cold = start(image)
+        call(cold, "CFG_InitAndLoad")
+        assert not cold.events
+        return bytes(cold.cpu.mem_read(s["g_cfg"], alt.cfg_size))
+
+    board = start(flash)
+    u = board.cpu
+    call(board, "CFG_InitAndLoad")
+    save = "CFG_Save_IfThereArePendingChanges"
+    pending = s["g_cfg_pendingChanges"]
+    call(board, "CFG_SetWiFiSSID", b"snapshot-one")
+    # Pause after the checksum, run a setter on a different stack, then
+    # resume the save. The first record must load and the later edit must stick.
+    u.ctl_flush_tb()
+    call(board, save, stop="HAL_Configuration_SaveConfigMemory")
+    context = u.context_save()
+    call(board, "CFG_SetShortStartupCommand", b"Power 1")
+    u.context_restore(context)
+    u.ctl_flush_tb()
+    board.run(s["HAL_Configuration_SaveConfigMemory"] | 1, BASE + APP)
+    assert any(u.mem_read(pending, 4))
+    saved = reload(board.flash())
+    assert b"snapshot-one" in saved and b"Power 1" not in saved
+    call(board, save)
+    assert not any(u.mem_read(pending, 4))
+    assert b"Power 1" in reload(board.flash())
+
+    call(board, "CFG_SetWiFiSSID", b"snapshot-two")
+    board.drop = True
+    call(board, save)
+    assert not board.drop and any(u.mem_read(pending, 4))
+    call(board, save)
+    assert not any(u.mem_read(pending, 4))
+    assert b"snapshot-two" in reload(board.flash())
+
+    call(board, "HAL_FlashVars_IncreaseBootCount")
+    board.drop = True
+    call(board, "HAL_FlashVars_SaveBootComplete")
+    assert not board.drop
+    cold = start(board.flash())
+    call(cold, "HAL_FlashVars_IncreaseBootCount")
+    assert call(cold, "HAL_FlashVars_GetBootFailures") == 1
+
+    board.initial = board.flash()
+    board.low, board.high = 0xFF000, 0x100000
+    mac = bytes.fromhex("024455667788")
+    board.drop = True
+    assert call(board, "WiFI_SetMacAddress", mac) == 1 and not board.drop
+    flash[0xFF00C:0xFF012] = mac
+    assert board.flash()[0xFF000:] == flash[0xFF000:]
+    board.events.clear()
+    assert call(board, "WiFI_SetMacAddress", mac) == 1 and not board.events
+    print("Concurrent settings edit, failed save retry and MAC sector preservation OK")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("rom", "mbed", "freertos"):
@@ -450,7 +544,7 @@ def main():
     parser.add_argument(
         "--extended",
         action="store_true",
-        help="also exercise interruptions, damaged uploads and the bootloader size limit",
+        help="also exercise storage failures, interruptions, damaged uploads and the bootloader size limit",
     )
     args = parser.parse_args()
     if not __debug__:
@@ -460,6 +554,8 @@ def main():
     mbed = Firmware("Mbed", args.mbed, Path("sdk/OpenRDA5981/.build/OpenBeken.elf"))
     alt = Firmware("FreeRTOS", args.freertos, Path("sdk/OpenRDA5981_FreeRTOS/bin/app.elf"))
     assert mbed.serial[: HEADER - BOOT] == alt.serial[: HEADER - BOOT]
+    if args.extended:
+        check_persistence(rom, alt)
     # Guard partition table and system data with a non-blank pattern.
     # EasyFlash starts erased and is populated by Mbed.
     flash = bytearray(bytes(range(256)) * 4096)
