@@ -24,6 +24,13 @@ With Unicorn 2.1.4 installed, run this from the application directory after buil
 python3 sdk/OpenRDA5981_FreeRTOS/tests/smoke.py sdk/OpenRDA5981_FreeRTOS output/freertos-test/OpenRDA5981_freertos-test_ota.img
 ```
 
+To exercise both UARTs with a linked UART_TCP driver, build the opt-in variant. Flag 26 selects UART1 on PB1/PB2. Hardware flow control selects UART1 on PD0–PD3 regardless of the flag. Unicorn models registers and invokes the firmware interrupt vectors. Pin timing and electrical handshaking still need a board.
+
+```sh
+make OpenRDA5981 APP_VERSION=uart-test RDA_UART_TCP=1
+python3 sdk/OpenRDA5981_FreeRTOS/tests/uart.py sdk/OpenRDA5981_FreeRTOS
+```
+
 ## Saved settings
 
 The FreeRTOS port keeps the original EasyFlash layout and reads RF calibration from the factory sector at `0xFF000`. A user MAC change saves a six-byte `RdaMac` override and takes effect at the next boot. Mbed ignores that key and uses its previous MAC. A blank chip can save a locally generated address in the same key. Erasing EasyFlash clears the override.
