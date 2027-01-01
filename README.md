@@ -24,17 +24,20 @@ With Unicorn 2.1.4 installed, run this from the application directory after buil
 python3 sdk/OpenRDA5981_FreeRTOS/tests/smoke.py sdk/OpenRDA5981_FreeRTOS output/freertos-test/OpenRDA5981_freertos-test_ota.img
 ```
 
+## Saved settings
+
+The FreeRTOS port keeps the original EasyFlash layout and reads RF calibration from the factory sector at `0xFF000`. A user MAC change saves a six-byte `RdaMac` override and takes effect at the next boot. Mbed ignores that key and uses its previous MAC. A blank chip can save a locally generated address in the same key. Erasing EasyFlash clears the override.
+
 ## OTA round trip
 
-Keep a previous firmware build with its matching ELF, raw application and OTA image. Supply your own 64 KiB RDA5981 ROM dump. The test checks the ROM revision by SHA-256. The dump is not distributed with the SDK.
+For the migration check use both [Mbed 1.18.332 release files](https://github.com/openshwprojects/OpenBK7231T_App/releases/tag/1.18.332), `OpenRDA5981_1.18.332.bin` and `OpenRDA5981_1.18.332_ota.img`, in the same directory. The fixture checks both SHA-256 hashes before using startup and HTTP symbols from a byte-matched rebuild of OpenBeken `c8aaa90b` with GCC 6-2017-q2. Supply a 64 KiB revision 4 ROM dump from your own module. No ROM or firmware binaries are bundled with the tests.
 
 ```sh
 python3 sdk/OpenRDA5981_FreeRTOS/tests/bootloader.py /path/to/rom.bin \
-  previous/OpenRDA5981_previous.bin \
-  output/freertos-test/OpenRDA5981_freertos-test.bin \
-  --source-elf previous/app.elf --extended
+  previous/OpenRDA5981_1.18.332.bin \
+  output/freertos-test/OpenRDA5981_freertos-test.bin --extended
 ```
 
-The test reads the matching ELFs, raw application binaries and adjacent `_ota.img` files. It runs the ROM, the serial image’s Ali bootloader, and startup to each OS scheduler on a simulated 1 MiB NOR. On FreeRTOS it also exercises the HTTP client worker with 20 requests each to `/` and `/index` and checks heap stability after warm-up. It calls the linked HTTP parser for `/api/ota` and `/api/reboot`, saves pending configuration and runs the reset routine. It checks both installs byte for byte, cold boots and cross-OS EasyFlash reads. The bootloader accepts up to 0x5D000 compressed bytes plus a 36-byte header.
+For a different previous Mbed or FreeRTOS build, keep its matching serial and OTA images and pass `--source-elf previous/app.elf`. The test uses `arm-none-eabi-nm` and `arm-none-eabi-objcopy` to check the ELFs against their images. It runs the ROM, the serial image’s Ali bootloader, and startup to each OS scheduler on a simulated 1 MiB NOR. On FreeRTOS it also exercises the HTTP client worker with 20 requests each to `/` and `/index` and checks heap stability after warm-up. It calls the linked HTTP parser for `/api/ota` and `/api/reboot`, saves pending configuration and runs the reset routine. It checks both installs byte for byte, cold boots and cross-OS EasyFlash reads. The bootloader accepts up to 0x5D000 compressed bytes plus a 36-byte header.
 
 `--extended` adds invalid CRC, interrupted upload, resets between flash commands during installation, and size boundary cases. The model uses ideal flash operations, a fresh CPU on reset, simulated peripherals and socket input, and a synthetic task context for HTTP. It skips task scheduling, radio operation and real-time delays. It cannot predict behaviour during a voltage dip or interrupted sector erase. Keep a serial recovery path and a full backup for hardware tests.

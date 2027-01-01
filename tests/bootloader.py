@@ -2,8 +2,10 @@
 
 import argparse
 import hashlib
+import json
 import struct
 import subprocess
+import tempfile
 import zlib
 from pathlib import Path
 
@@ -42,16 +44,7 @@ class Firmware:
         self.serial = serial.read_bytes()
         self.raw = self.serial[APP - BOOT :]
         self.image = serial.with_name(serial.stem + "_ota.img").read_bytes()
-        self.symbols = {}
-        for line in subprocess.check_output(
-            ["arm-none-eabi-nm", "-n", "-S", elf], text=True
-        ).splitlines():
-            fields = line.split()
-            if len(fields) in (3, 4):
-                self.symbols[fields[-1]] = int(fields[0], 16)
-                if fields[-1] == "g_cfg":
-                    self.cfg_size = int(fields[1], 16)
-        assert self.raw == elf.with_suffix(".bin").read_bytes()
+        self._load_symbols(elf)
         assert len(self.raw) <= OTA - APP
         assert struct.unpack_from("<III", self.serial, HEADER - BOOT + 28) == (
             BASE + APP,
@@ -66,6 +59,34 @@ class Firmware:
         assert magic == 0xAEAE and int(version.rstrip(b"\0")) == crc(self.raw)
         assert crc(self.image[36:]) == checksum and length == len(self.image) - 36 <= LIMIT
 
+    def _load_symbols(self, elf):
+        if elf is None:
+            # Only this pair was byte-matched to the Mbed ELF used for these
+            # nm -n -S addresses. A different release needs its own ELF.
+            fixture = json.loads(Path(__file__).with_name("mbed_1_18_332.json").read_text())
+            if (
+                hashlib.sha256(self.serial).hexdigest() != fixture["serial_sha256"]
+                or hashlib.sha256(self.image).hexdigest() != fixture["ota_sha256"]
+            ):
+                raise ValueError("Expected both Mbed 1.18.332 release files or a matching --source-elf")
+            self.symbols = fixture["symbols"]
+            self.cfg_size = fixture["cfg_size"]
+            return
+
+        self.symbols = {}
+        for line in subprocess.check_output(
+            ["arm-none-eabi-nm", "-n", "-S", elf], text=True
+        ).splitlines():
+            fields = line.split()
+            if len(fields) in (3, 4):
+                self.symbols[fields[-1]] = int(fields[0], 16)
+                if fields[-1] == "g_cfg":
+                    self.cfg_size = int(fields[1], 16)
+        # The sibling .bin may itself be the serial image with a loader prefix.
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = Path(tmp) / "app.bin"
+            subprocess.run(["arm-none-eabi-objcopy", "-O", "binary", elf, raw], check=True)
+            assert self.raw == raw.read_bytes(), f"{elf} does not match the serial image"
 
 class Board:
     """Fresh CPU for each reset. Only the SPI NOR contents persist."""
@@ -679,7 +700,11 @@ def main():
     parser.add_argument("rom", type=Path)
     parser.add_argument("previous", type=Path, help="Mbed or earlier FreeRTOS serial image")
     parser.add_argument("current", type=Path, help="current FreeRTOS serial image")
-    parser.add_argument("--source-elf", type=Path, help="previous ELF, defaults to previous image with .elf suffix")
+    parser.add_argument(
+        "--source-elf",
+        type=Path,
+        help="previous ELF, defaults to the adjacent .elf or pinned Mbed 1.18.332 release symbols",
+    )
     parser.add_argument("--target-elf", type=Path, default=Path(__file__).resolve().parents[1] / "bin/app.elf")
     parser.add_argument(
         "--extended",
@@ -691,7 +716,10 @@ def main():
         parser.error("Assertions are required, run without -O")
     rom = args.rom.read_bytes()
     assert hashlib.sha256(rom).hexdigest() == ROM_HASH, "Expected the 64 KiB revision 4 RDA5981 ROM"
-    previous = Firmware("Mbed", args.previous, args.source_elf or args.previous.with_suffix(".elf"))
+    source_elf = args.source_elf or args.previous.with_suffix(".elf")
+    if args.source_elf is None and not source_elf.exists():
+        source_elf = None
+    previous = Firmware("Mbed", args.previous, source_elf)
     if "uxCriticalNesting" in previous.symbols:
         previous.name = "previous FreeRTOS"
     current = Firmware("FreeRTOS", args.current, args.target_elf)
